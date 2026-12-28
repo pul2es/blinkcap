@@ -22,23 +22,36 @@ impl Rect {
     }
 }
 
-/// The most an encoder is asked for.
+/// The most an encoder is asked for. H.264 counts in blocks of 16x16 pixels.
 #[derive(Clone, Copy)]
 pub struct Limit {
-    pub side: u32,
-    pub area: u64,
+    side: u32,
+    blocks: u32,
 }
 
-/// 4096x2304 is the most H.264 level 5.2 allows, and what editors decode well.
-pub const HARDWARE: Limit = Limit {
-    side: 4096,
-    area: 4096 * 2304,
-};
+/// Level 5.2 of H.264, the highest that graphics cards and editors commonly take, allows 36 864
+/// blocks a picture and 2 073 600 a second. The smaller ones are for cards that can do less.
+pub fn hardware(fps: u32) -> [Limit; 3] {
+    let most = Limit {
+        side: 4096,
+        blocks: (2_073_600 / fps).min(36_864),
+    };
+    let uhd = Limit {
+        side: 3840,
+        blocks: (240 * 135).min(most.blocks),
+    };
+    [most, uhd, SOFTWARE]
+}
+
 /// The encoder of Windows runs on the processor: more than Full HD would not keep up.
 pub const SOFTWARE: Limit = Limit {
     side: 1920,
-    area: 1920 * 1200,
+    blocks: 120 * 75,
 };
+
+fn blocks((width, height): (u32, u32)) -> u32 {
+    width.div_ceil(16) * height.div_ceil(16)
+}
 
 /// Hardware encoders refuse very small pictures; those get black edges.
 const LEAST: (u32, u32) = (160, 64);
@@ -51,18 +64,22 @@ fn even(value: f64) -> u32 {
 pub fn canvas(width: u32, height: u32, limit: Limit) -> (u32, u32) {
     // An odd last column or row is left out rather than blurring the whole picture by scaling.
     let (width, height) = ((width & !1).max(2), (height & !1).max(2));
-    let area = width as f64 * height as f64;
-    let scale = (limit.side as f64 / width.max(height) as f64)
-        .min((limit.area as f64 / area).sqrt())
-        .min(1.0);
-    let fit = |side: u32| {
-        if scale < 1.0 {
-            even(side as f64 * scale) & !1
-        } else {
-            side
+    let mut scale = (limit.side as f64 / width.max(height) as f64).min(1.0);
+    loop {
+        let fit = |side: u32| {
+            if scale < 1.0 {
+                even(side as f64 * scale)
+            } else {
+                side
+            }
+        };
+        let size = (fit(width), fit(height));
+        if blocks(size) <= limit.blocks {
+            return (size.0.max(LEAST.0), size.1.max(LEAST.1));
         }
-    };
-    (fit(width).max(LEAST.0), fit(height).max(LEAST.1))
+        // Whole blocks do not shrink evenly, so go down in small steps.
+        scale *= 0.999;
+    }
 }
 
 /// Which part of the source is used and where it goes in the film. A source that no longer has
@@ -130,12 +147,37 @@ mod tests {
 
     #[test]
     fn film_sizes() {
-        assert_eq!(canvas(1920, 1080, HARDWARE), (1920, 1080));
-        assert_eq!(canvas(641, 361, HARDWARE), (640, 360));
-        assert_eq!(canvas(5120, 1440, HARDWARE), (4096, 1152));
-        assert_eq!(canvas(2160, 3840, HARDWARE), (2160, 3840));
+        let [most, uhd, _] = hardware(60);
+        assert_eq!(canvas(1920, 1080, most), (1920, 1080));
+        assert_eq!(canvas(641, 361, most), (640, 360));
+        assert_eq!(canvas(5120, 1440, most), (4096, 1152));
+        assert_eq!(canvas(2160, 3840, most), (2160, 3840));
+        assert_eq!(canvas(5120, 2880, uhd), (3840, 2160));
         assert_eq!(canvas(3840, 2160, SOFTWARE), (1920, 1080));
-        assert_eq!(canvas(31, 9, HARDWARE), (160, 64));
+        assert_eq!(canvas(31, 9, most), (160, 64));
+    }
+
+    #[test]
+    fn hardware_takes_large_screens() {
+        let [fast, ..] = hardware(60);
+        let [slow, ..] = hardware(30);
+        assert_eq!(canvas(4096, 2160, fast), (4096, 2160));
+        assert_eq!(canvas(4096, 2304, slow), (4096, 2304));
+        for (width, height) in [
+            (4096, 2304),
+            (3840, 2400),
+            (5120, 2880),
+            (6016, 3384),
+            (2400, 3840),
+        ] {
+            let size = canvas(width, height, fast);
+            assert!(
+                blocks(size) * 60 <= 2_073_600 && blocks(size) > 33_500,
+                "{size:?}"
+            );
+            let bend = size.0 as f64 / size.1 as f64 / (width as f64 / height as f64);
+            assert!((bend - 1.0).abs() < 0.002, "{size:?}");
+        }
     }
 
     #[test]

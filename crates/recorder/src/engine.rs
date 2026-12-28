@@ -17,31 +17,25 @@ use windows::Win32::UI::HiDpi::{
 };
 
 use crate::capture::{Capture, Picture, Subject};
-use crate::files::{self, Saved};
+use crate::files::{self, Saved, Unsaved};
 use crate::gpu::{Converter, Gpu};
-use crate::layout::{HARDWARE, SOFTWARE, bit_rate, canvas, place};
+use crate::layout::{SOFTWARE, bit_rate, canvas, hardware, place};
 use crate::sound::Source;
-use crate::system::{Alarm, Com, Media, Signal, explain};
-use crate::time::{RATE, SECOND, Timeline, now, sample_at, tick};
+use crate::system::{Alarm, Awake, Com, Media, Signal, explain};
+use crate::time::{RATE, SECOND, SOUND_DELAY, Step, Timeline, now, sample_at, tick};
 use crate::tone::{ToneMap, hdr_scale};
-use crate::track::{Frame, fade};
+use crate::track::{Frame, fade, mix};
 use crate::writer::{Settings, Writer};
 use crate::{Event, Options, Poster};
 
 type Tell = Arc<dyn Fn(Event) + Send + Sync>;
 
-/// Sound is mixed this long after it was heard, when packets of slow devices have arrived too.
-const SOUND_DELAY: i64 = SECOND / 4;
-/// Pictures reach us a few milliseconds after their time stamp.
-const PICTURE_DELAY: i64 = SECOND / 125;
 /// A window may show nothing new, or nothing at all, when the recording starts.
 const FIRST_PICTURE: i64 = SECOND;
-/// Further behind than this the computer slept or cannot keep up; that time is left out.
-const TOO_LATE: i64 = 3 * SECOND;
 /// The recording ends when the disk has less room than this.
 const LEAST_ROOM: u64 = 300 << 20;
 /// AAC works on blocks of this many samples.
-const BLOCK: i64 = 1024;
+const BLOCK: usize = 1024;
 
 /// What the handle and the threads share.
 pub struct Shared {
@@ -79,6 +73,9 @@ pub fn start(options: Options, tell: Tell) -> Result<Arc<Shared>, String> {
     if files::free_space(&options.work_dir).is_some_and(|free| free < LEAST_ROOM) {
         return Err("The disk is nearly full. Free some space and try again".into());
     }
+    let folder = options.file.parent().unwrap_or(Path::new(""));
+    files::check_folder(folder)
+        .map_err(|error| format!("Videos cannot be saved in {}: {error}", folder.display()))?;
     let failed = explain("The recorder cannot start");
     let make = || {
         windows::core::Result::Ok(Shared {
@@ -196,37 +193,46 @@ fn conclude(
             saved: None,
         };
     }
-    let saved = files::save(growing, &options.file);
-    let (file, reason) = match saved {
-        Ok(Saved::Normal(file)) => (file, None),
-        Ok(Saved::Fragments(file, reason)) => (file, Some(reason)),
-        Ok(Saved::Empty) => {
+    let Saved { file, note } = match files::save(growing, &options.file) {
+        Ok(saved) => saved,
+        Err(Unsaved::Empty) => {
             let _ = fs::remove_file(growing);
             return Event::Failed {
                 why: failure.unwrap_or("Nothing was recorded".into()),
                 saved: None,
             };
         }
-        Err(why) => {
-            let why = failure.map_or(why.clone(), |first| format!("{first}. {why}"));
+        Err(Unsaved::Waiting { file, why }) => {
+            let why = format!("The video could not be saved: {why}");
             return Event::Failed {
-                why,
-                saved: Some(growing.to_owned()),
+                why: failure.map_or(why.clone(), |first| format!("{first}. {why}")),
+                saved: Some(file),
+            };
+        }
+        Err(Unsaved::Damaged { file, why }) => {
+            let why = format!(
+                "The video cannot be read: {why}. It is kept: {}",
+                file.display()
+            );
+            return Event::Failed {
+                why: failure.map_or(why.clone(), |first| format!("{first}. {why}")),
+                saved: None,
             };
         }
     };
     if let Some(why) = failure {
         return Event::Failed {
-            why,
+            why: note.map_or(why.clone(), |note| {
+                format!("{why}. {}", note.trim_end_matches('.'))
+            }),
             saved: Some(file),
         };
     }
-    let reason = reason.map(|reason| {
-        format!(
-            "The video was kept in its recording format, which some editors cannot open: {reason}."
-        )
+    let microphone = shared.microphone.was_replaced().then(|| {
+        "The microphone you chose was not connected all the time; the default one was recorded meanwhile."
+            .to_string()
     });
-    let notes: Vec<String> = [end.note, reason].into_iter().flatten().collect();
+    let notes: Vec<String> = [end.note, microphone, note].into_iter().flatten().collect();
     Event::Stopped {
         file,
         length: Duration::from_nanos(tick(end.pictures, options.fps) as u64 * 100),
@@ -241,13 +247,19 @@ struct Studio {
     capture: Capture,
     converter: Converter,
     tone: Option<ToneMap>,
+    /// Brightness of the HDR screen that `tone` was made for; None on an ordinary screen.
+    scale: Option<f32>,
     gpu: Arc<Gpu>,
     writer: Writer,
     size: (u32, u32),
     poster: Option<Poster>,
+    /// Why the film is not made as it should be.
+    encoder_note: Option<String>,
     /// Pictures and sound samples written so far.
     pictures: i64,
     samples: i64,
+    /// Mixed sound that does not fill a block yet.
+    waiting: Vec<Frame>,
 }
 
 fn film(
@@ -273,11 +285,15 @@ fn film(
         pictures,
         poster,
         capture,
+        encoder_note,
         ..
     } = studio;
     drop(capture);
     let note = match (result, writer.finish()) {
-        (Ok(note), Ok(())) => note,
+        (Ok(note), Ok(())) => {
+            let notes: Vec<String> = [note, encoder_note].into_iter().flatten().collect();
+            (!notes.is_empty()).then(|| notes.join(" "))
+        }
         // The fragments written before are in the file; the rest of the work goes on with them.
         (Err(why), _) => return Err(why),
         (Ok(_), Err(error)) => {
@@ -305,46 +321,20 @@ impl Studio {
         let scale = hdr_scale(subject.monitor());
         // A screen that was asked for in HDR but cannot be converted is recorded as it comes.
         let tone = scale.and_then(|scale| ToneMap::new(gpu.clone(), scale).ok());
-        let interval = tick(1, options.fps);
-        let capture = Capture::new(
-            &gpu,
-            &subject,
-            options.pointer,
-            tone.is_some(),
-            interval,
-            shared.wake.clone(),
-        )
-        .map_err(explain(match subject {
-            Subject::Window(_) => {
-                "Windows does not let this window be recorded by itself. Record an area instead"
-            }
-            Subject::Monitor { .. } => "Windows does not let this screen be recorded",
-        }))?;
-        let part = subject.part(capture.size);
-        let (width, height) = (part.width().max(0) as u32, part.height().max(0) as u32);
-
-        let open = |hardware: bool| {
-            let size = canvas(width, height, if hardware { HARDWARE } else { SOFTWARE });
-            let bit_rate = bit_rate(size, options.fps, options.quality);
-            let settings = Settings {
-                size,
-                fps: options.fps,
-                bit_rate,
-                hardware,
-            };
-            Writer::new(growing, &gpu, &settings).map(|writer| (writer, size))
-        };
-        // For trying out what a computer without a video encoder does.
-        let hardware = std::env::var_os("BLINKCAP_SOFTWARE_ENCODER").is_none();
-        let best = if hardware {
-            open(true).ok().filter(|(writer, _)| writer.is_hardware())
-        } else {
-            None
-        };
-        let (writer, size) = match best {
-            Some(best) => best,
-            None => open(false).map_err(explain("The video encoder does not start"))?,
-        };
+        let capture = start_capture(&gpu, &subject, options, tone.is_some(), shared).map_err(
+            explain(match subject {
+                Subject::Window(_) => {
+                    "Windows does not let this window be recorded by itself. Record an area instead"
+                }
+                Subject::Monitor { .. } => "Windows does not let this screen be recorded",
+            }),
+        )?;
+        let part = subject
+            .part(capture.size)
+            .ok_or("The chosen area is too small")?;
+        let (width, height) = (part.width() as u32, part.height() as u32);
+        let (writer, encoder_note) = open_writer(options, growing, &gpu, (width, height))?;
+        let size = writer.size();
         let converter = Converter::new(gpu.clone(), size)
             .map_err(explain("The graphics card cannot convert video"))?;
         Ok(Self {
@@ -352,12 +342,15 @@ impl Studio {
             capture,
             converter,
             tone,
+            scale,
             gpu,
             writer,
             size,
             poster: None,
+            encoder_note,
             pictures: 0,
             samples: 0,
+            waiting: Vec::new(),
         })
     }
 
@@ -386,17 +379,41 @@ impl Studio {
     }
 
     fn convert(&mut self, picture: &Picture) -> windows::core::Result<()> {
+        // The area is not on the screen any more: the last picture stays.
+        let Some(part) = self.subject.part(picture.size) else {
+            return Ok(());
+        };
         let mut texture = picture.texture()?;
         if let Some(tone) = &mut self.tone {
             texture = tone.apply(&texture)?;
         }
-        let (source, target) = place(self.subject.part(picture.size), self.size);
+        let (source, target) = place(part, self.size);
         self.converter.convert(&texture, source, target)?;
         if self.poster.is_none() {
             // Only an ornament: a film without it is still a film.
             self.poster = self.gpu.poster(&texture, source).ok();
         }
         Ok(())
+    }
+
+    /// The user may turn HDR on or off, change its brightness, or move the window to another
+    /// screen. Without the matching conversion the film would be washed out or too dark.
+    fn follow_colours(&mut self, options: &Options, shared: &Shared) {
+        let scale = hdr_scale(self.subject.monitor());
+        if scale == self.scale {
+            return;
+        }
+        let tone = scale.and_then(|scale| ToneMap::new(self.gpu.clone(), scale).ok());
+        if tone.is_some() != self.tone.is_some() {
+            // The pictures come in another format. If that fails now, the next look tries again.
+            let Ok(capture) =
+                start_capture(&self.gpu, &self.subject, options, tone.is_some(), shared)
+            else {
+                return;
+            };
+            self.capture = capture;
+        }
+        (self.scale, self.tone) = (scale, tone);
     }
 
     /// Runs until the end of the film and returns a note if that was not the user's wish.
@@ -409,64 +426,57 @@ impl Studio {
         let fps = options.fps;
         let mut note = None;
         let mut next_look = now() + SECOND;
-        let mut missing = 0;
+        // Lets go by itself at the end, however that comes.
+        let mut awake = Awake::new();
         loop {
             if shared.is_discarded() {
                 return Ok(None);
             }
             let time = now();
+            // Time that was slept through is left out before anything else can end the film late.
+            let step = shared.time().step(time);
+            if step == Step::Skipped {
+                continue;
+            }
             if self.capture.is_closed() || time >= next_look {
                 next_look = time + SECOND;
-                let ended = shared.time().is_ended();
-                if let Some(why) = self.trouble(options).filter(|_| !ended) {
-                    shared.time().end(time);
-                    note = Some(why);
-                }
-            }
-
-            let start = tick(self.pictures, fps);
-            let (real, ended, length) = {
-                let line = shared.time();
-                (
-                    line.real(start),
-                    line.is_ended(),
-                    line.position(i64::MAX / 4),
-                )
-            };
-            // Even a recording stopped at once has one picture; a file without any is none.
-            let real = real.or((ended && self.pictures == 0).then_some(time));
-            match real {
-                Some(real) if time >= real + PICTURE_DELAY => {
-                    let late = time - real;
-                    if late > TOO_LATE && shared.time().skip(start, time) {
-                        missing += late;
+                if !shared.time().is_ended() {
+                    if let Some(why) = self.trouble(options) {
+                        shared.time().end(time);
+                        note = Some(why);
                         continue;
                     }
+                    self.follow_colours(options, shared);
+                }
+            }
+            awake.set(!matches!(step, Step::Paused | Step::Drain | Step::Done));
+            match step {
+                Step::Write(real) => {
                     self.show(real)?;
                     self.write_picture()?;
-                    let next = shared.time().real(tick(self.pictures, fps));
+                    let next = {
+                        let mut line = shared.time();
+                        line.wrote(tick(self.pictures, fps));
+                        line.real(tick(self.pictures, fps))
+                    };
                     self.capture.want(next.unwrap_or(i64::MAX));
                     self.write_sound(shared, None)?;
                 }
-                Some(real) => alarm.sleep(real + PICTURE_DELAY - time, &shared.wake),
-                // All pictures are written; the sound of the last quarter second is still to come.
-                None if ended => {
-                    let ready = shared.time().position(time - SOUND_DELAY) >= length;
-                    if ready {
-                        break;
-                    }
-                    alarm.sleep(SOUND_DELAY / 4, &shared.wake);
-                }
-                None => {
+                Step::Wait(time) => alarm.sleep(time, &shared.wake),
+                Step::Paused => {
                     self.write_sound(shared, None)?;
-                    // Paused. Look now and then whether the window is still there.
+                    // Look now and then whether the window is still there.
                     alarm.sleep(SECOND / 2, &shared.wake);
                 }
+                Step::Drain => alarm.sleep(SOUND_DELAY / 4, &shared.wake),
+                Step::Done => break,
+                Step::Skipped => {}
             }
         }
         // As near to the length of the pictures as whole AAC blocks can be.
-        let wanted = self.pictures * RATE / fps as i64;
-        self.write_sound(shared, Some(((wanted + BLOCK / 2) / BLOCK).max(1) * BLOCK))?;
+        let (wanted, block) = (self.pictures * RATE / fps as i64, BLOCK as i64);
+        self.write_sound(shared, Some(((wanted + block / 2) / block).max(1) * block))?;
+        let missing = shared.time().missing();
         if missing > 0 && note.is_none() {
             let seconds = (missing + SECOND / 2) / SECOND;
             note = Some(format!(
@@ -496,30 +506,114 @@ impl Studio {
         Ok(())
     }
 
-    /// Mixes and writes the sound that is ready in whole blocks, or everything up to `end`.
+    /// Mixes the sound that is ready, or everything up to `end`, and writes it in whole blocks.
     fn write_sound(&mut self, shared: &Shared, end: Option<i64>) -> Result<(), String> {
         // Never ahead of the pictures: time that is left out later must not have sound yet.
         let heard = sample_at(shared.time().position(now() - SOUND_DELAY));
         let ready = end.unwrap_or(heard.min(self.pictures * RATE / self.writer.fps() as i64));
-        let mut mix = [[0.0; 2]; BLOCK as usize];
-        while self.samples + BLOCK <= ready {
-            let stretches = shared.time().stretches(self.samples, mix.len());
-            mix.fill([0.0; 2]);
-            let mut rest: &mut [Frame] = &mut mix;
-            for stretch in stretches {
-                let (part, after) = rest.split_at_mut(stretch.count);
-                rest = after;
-                if let Some(real) = stretch.real {
-                    shared.system.track().add_to(real, part);
-                    shared.microphone.track().add_to(real, part);
-                    fade(part, stretch.since_cut, stretch.until_cut);
-                }
+        loop {
+            // Mixed up to the last sample and not only in whole blocks: during a long pause the
+            // sources throw away what is still waiting for its block.
+            let at = self.samples + self.waiting.len() as i64;
+            let count = (ready - at).clamp(0, (BLOCK - self.waiting.len()) as i64) as usize;
+            self.waiting.extend(mixed(shared, at, count));
+            if self.waiting.len() < BLOCK || self.samples + BLOCK as i64 > ready {
+                return Ok(());
             }
             self.writer
-                .sound(self.samples, &mix)
+                .sound(self.samples, &self.waiting)
                 .map_err(explain("The sound could not be written"))?;
-            self.samples += BLOCK;
+            self.waiting.clear();
+            self.samples += BLOCK as i64;
         }
-        Ok(())
     }
+}
+
+/// `count` samples of the film from `at` on, of both sources.
+fn mixed(shared: &Shared, at: i64, count: usize) -> Vec<Frame> {
+    let stretches = shared.time().stretches(at, count);
+    let mut system = vec![[0.0; 2]; count];
+    let mut microphone = vec![[0.0; 2]; count];
+    let mut from = 0;
+    for stretch in stretches {
+        let part = from..from + stretch.count;
+        from = part.end;
+        if let Some(real) = stretch.real {
+            for (source, sound) in [
+                (&shared.system, &mut system[part.clone()]),
+                (&shared.microphone, &mut microphone[part]),
+            ] {
+                source.track().add_to(real, sound);
+                fade(sound, stretch.since_cut, stretch.until_cut);
+            }
+        }
+    }
+    let both = system.into_iter().zip(microphone);
+    both.map(|(one, other)| [mix(one[0], other[0]), mix(one[1], other[1])])
+        .collect()
+}
+
+fn start_capture(
+    gpu: &Gpu,
+    subject: &Subject,
+    options: &Options,
+    hdr: bool,
+    shared: &Shared,
+) -> windows::core::Result<Capture> {
+    let interval = tick(1, options.fps);
+    Capture::new(
+        gpu,
+        subject,
+        options.pointer,
+        hdr,
+        interval,
+        shared.wake.clone(),
+    )
+}
+
+/// The best encoder that takes the film: the graphics card, the graphics card with a smaller
+/// picture, the processor. Returns a note too if it is not the first.
+fn open_writer(
+    options: &Options,
+    growing: &Path,
+    gpu: &Gpu,
+    source: (u32, u32),
+) -> Result<(Writer, Option<String>), String> {
+    let open = |size, hardware| {
+        let settings = Settings {
+            size,
+            fps: options.fps,
+            bit_rate: bit_rate(size, options.fps, options.quality),
+            hardware,
+        };
+        Writer::new(growing, gpu, &settings)
+    };
+    let mut sizes = hardware(options.fps)
+        .map(|limit| canvas(source.0, source.1, limit))
+        .to_vec();
+    let best = sizes[0];
+    sizes.dedup();
+    // For trying out what a computer without a video encoder does.
+    if std::env::var_os("BLINKCAP_SOFTWARE_ENCODER").is_some() {
+        sizes.clear();
+    }
+    for size in sizes {
+        // Windows may answer with its own encoder instead of an error.
+        if let Some(writer) = open(size, true).ok().filter(Writer::is_hardware) {
+            let note = (size != best).then(|| {
+                format!(
+                    "The graphics card could not encode {}x{}, so the video is {}x{}.",
+                    best.0, best.1, size.0, size.1
+                )
+            });
+            return Ok((writer, note));
+        }
+    }
+    let size = canvas(source.0, source.1, SOFTWARE);
+    let writer = open(size, false).map_err(explain("The video encoder does not start"))?;
+    let note = format!(
+        "The graphics card could not encode the video, so the processor did it, at {}x{}.",
+        size.0, size.1
+    );
+    Ok((writer, Some(note)))
 }

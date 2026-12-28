@@ -110,21 +110,22 @@ impl Subject {
         }
     }
 
-    /// The part of a captured picture that is wanted.
-    pub fn part(&self, (width, height): (i32, i32)) -> Rect {
+    /// The part of a captured picture that is wanted. None if a change of the resolution has put
+    /// it outside: other parts of the screen are nobody's business.
+    pub fn part(&self, (width, height): (i32, i32)) -> Option<Rect> {
         let whole = Rect {
             left: 0,
             top: 0,
             right: width,
             bottom: height,
         };
-        match self {
-            // After a change of the resolution the part may be partly or wholly outside.
+        let part = match self {
             Self::Monitor {
                 part: Some(part), ..
-            } => part.common(&whole).unwrap_or(whole),
+            } => part.common(&whole)?,
             _ => whole,
-        }
+        };
+        (part.width() >= 2 && part.height() >= 2).then_some(part)
     }
 
     fn item(&self) -> Result<GraphicsCaptureItem> {
@@ -339,5 +340,32 @@ impl Drop for Capture {
         let _ = self.pool.Close();
         // The handler may outlive us for a moment; the pictures must not.
         self.inbox.pictures().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_region_never_becomes_the_whole_screen() {
+        let part = Rect {
+            left: 2000,
+            top: 100,
+            right: 2400,
+            bottom: 1200,
+        };
+        let subject = Subject::Monitor {
+            monitor: HMONITOR::default(),
+            part: Some(part),
+        };
+        assert_eq!(subject.part((2560, 1440)), Some(part));
+        let cut = Rect {
+            bottom: 1000,
+            ..part
+        };
+        assert_eq!(subject.part((2560, 1000)), Some(cut));
+        assert_eq!(subject.part((1920, 1080)), None);
+        assert_eq!(subject.part((2001, 1080)), None);
     }
 }

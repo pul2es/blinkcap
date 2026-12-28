@@ -124,8 +124,11 @@ impl Follower {
         };
         if let Some(error) = error {
             self.error += (error - self.error) * 0.05;
-            let learnt = self.error * frames.len() as f64 * PULL * PULL / 4.0;
-            self.drift = (self.drift - learnt).clamp(-0.001, 0.001);
+            // A pause of the sound says nothing about the clock.
+            if error.abs() <= GAP {
+                let learnt = self.error * frames.len() as f64 * PULL * PULL / 4.0;
+                self.drift = (self.drift - learnt).clamp(-0.001, 0.001);
+            }
         }
         let gap = error.is_some_and(|error| error > GAP);
         if gap || self.error.abs() > LOST {
@@ -202,15 +205,19 @@ pub fn fade(frames: &mut [Frame], since_cut: i64, until_cut: i64) {
     }
 }
 
-/// Leaves normal levels alone and bends the peaks of two loud sources below full scale.
-pub fn limit(value: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let size = value.abs();
-    if size <= KNEE {
-        return value;
+/// Adds the two sources. Where both together are too loud, the peaks are bent below full scale;
+/// one source alone is never changed.
+pub fn mix(one: f32, other: f32) -> f32 {
+    let sum = one + other;
+    let knee = one.abs().max(other.abs()).clamp(0.8, 1.0);
+    let (over, room) = (sum.abs() - knee, 1.0 - knee);
+    if over <= 0.0 {
+        sum
+    } else if room > 0.0 {
+        (knee + room * (over / room).tanh()).copysign(sum)
+    } else {
+        1f32.copysign(sum)
     }
-    let room = 1.0 - KNEE;
-    (KNEE + room * ((size - KNEE) / room).tanh()).copysign(value)
 }
 
 #[cfg(test)]
@@ -268,9 +275,21 @@ mod tests {
     }
 
     #[test]
-    fn limiter() {
-        assert_eq!(limit(0.5), 0.5);
-        assert!(limit(1.6) < 1.0 && limit(1.6) > limit(1.0));
-        assert_eq!(limit(-1.2), -limit(1.2));
+    fn mixing() {
+        assert_eq!((mix(0.97, 0.0), mix(0.0, -0.9)), (0.97, -0.9));
+        assert_eq!(mix(0.3, 0.4), 0.3 + 0.4);
+        assert!(mix(0.8, 0.8) < 1.0 && mix(0.8, 0.8) > mix(0.7, 0.3));
+        assert_eq!(mix(-0.7, -0.6), -mix(0.7, 0.6));
+        assert!((mix(0.95, 0.01) - 0.95).abs() < 0.011);
+    }
+
+    /// Sound that stops and starts again must not look like a wrong clock.
+    #[test]
+    fn a_gap_teaches_nothing() {
+        let (mut follower, mut track) = (Follower::new(), Track::default());
+        for n in 0..50 {
+            follower.put(Some(n as f64 * 10_000.0), &[[0.1; 2]; 480], &mut track);
+        }
+        assert_eq!(follower.drift, 0.0);
     }
 }

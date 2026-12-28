@@ -5,6 +5,9 @@ use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
     SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
@@ -106,6 +109,35 @@ impl Media {
 impl Drop for Media {
     fn drop(&mut self) {
         let _ = unsafe { MFShutdown() };
+    }
+}
+
+/// Keeps the computer and its screen from falling asleep. Belongs to the thread that made it.
+pub struct Awake {
+    on: bool,
+}
+
+impl Awake {
+    pub fn new() -> Self {
+        Self { on: false }
+    }
+
+    pub fn set(&mut self, on: bool) {
+        if self.on != on {
+            self.on = on;
+            let wish = if on {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            unsafe { SetThreadExecutionState(wish) };
+        }
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.set(false);
     }
 }
 

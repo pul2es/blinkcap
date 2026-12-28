@@ -11,6 +11,12 @@ use std::path::Path;
 
 type Name = [u8; 4];
 
+/// Far beyond a real fragment (half a second) or its table; a damaged number may say anything.
+const MOST_SAMPLES: u32 = 1 << 20;
+const MOST_TABLE: u64 = 64 << 20;
+/// How much a crash can cut off at most, if nothing before shows how large fragments are.
+const LAST_FRAGMENT: u64 = 16 << 20;
+
 fn broken(what: &str) -> Error {
     Error::new(
         ErrorKind::InvalidData,
@@ -100,6 +106,8 @@ struct Sample {
 /// Samples that lie one after the other in the file.
 struct Chunk {
     offset: u64,
+    /// Where it is in the new file.
+    place: u64,
     samples: u32,
     bytes: u64,
 }
@@ -156,6 +164,9 @@ fn read_fragment(
             let mut run = Cursor(trun);
             let flags = run.u32()?;
             let count = run.u32()?;
+            if count > MOST_SAMPLES {
+                return Err(broken("a fragment is too long"));
+            }
             if let Some(shift) = run.u32_if(flags & 1 != 0)? {
                 next = base.saturating_add_signed(shift as i32 as i64);
             }
@@ -180,6 +191,7 @@ fn read_fragment(
                 track: id,
                 chunk: Chunk {
                     offset,
+                    place: 0,
                     samples: count,
                     bytes: next - offset,
                 },
@@ -190,20 +202,69 @@ fn read_fragment(
     Ok((found, end))
 }
 
-/// Writes `from` as an ordinary MP4 to the new file `to`. A last fragment that a crash cut off is
-/// left out. Returns the number of pictures.
-pub fn defragment(from: &Path, to: &Path) -> io::Result<u64> {
-    let mut input = BufReader::new(File::open(from)?);
-    let length = input.get_ref().metadata()?.len();
-    let mut moov = Vec::new();
-    let mut tracks = HashMap::new();
-    let mut order = Vec::new();
-    let mut at = 0;
-    while at + 8 <= length {
-        input.seek(SeekFrom::Start(at))?;
+/// A fragmented film with its tables read.
+pub struct Film {
+    input: BufReader<File>,
+    moov: Vec<u8>,
+    tracks: HashMap<u32, Track>,
+    /// Track and number of each chunk, in the order of the file.
+    order: Vec<(u32, usize)>,
+    /// Bytes at the end that cannot be read, beyond the one fragment that a crash cuts off.
+    pub lost: u64,
+}
+
+impl Film {
+    /// Reads all tables up to the end, the last whole fragment, or damage.
+    pub fn read(from: &Path) -> io::Result<Self> {
+        let file = File::open(from)?;
+        let length = file.metadata()?.len();
+        let mut film = Self {
+            input: BufReader::new(file),
+            moov: Vec::new(),
+            tracks: HashMap::new(),
+            order: Vec::new(),
+            lost: 0,
+        };
+        // Beginnings of the fragment being read, and the size of the largest one.
+        let (mut at, mut fragment, mut largest) = (0, 0, 0);
+        let mut damaged = false;
+        while at + 8 <= length {
+            match film.read_box(at, length) {
+                Ok(Some((name, end))) => {
+                    if name == *b"moof" {
+                        fragment = at;
+                    } else if name == *b"mdat" {
+                        largest = largest.max(end - fragment);
+                    }
+                    at = end;
+                }
+                Ok(None) => break,
+                Err(error) if error.kind() == ErrorKind::InvalidData => {
+                    damaged = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let rest = length - at.min(length);
+        // Fragments differ in size, so a cut one may be larger than those before.
+        let cut = if largest == 0 {
+            LAST_FRAGMENT
+        } else {
+            4 * largest + (1 << 20)
+        };
+        if damaged || rest > cut {
+            film.lost = rest;
+        }
+        Ok(film)
+    }
+
+    /// Reads the box at `at`. Returns its name and end, or None if it is not whole.
+    fn read_box(&mut self, at: u64, length: u64) -> io::Result<Option<(Name, u64)>> {
+        self.input.seek(SeekFrom::Start(at))?;
         let mut head = [0; 16];
         let there = (length - at).min(16) as usize;
-        input.read_exact(&mut head[..there])?;
+        self.input.read_exact(&mut head[..there])?;
         let mut cursor = Cursor(&head);
         let (short, name) = (cursor.u32()? as u64, cursor.take::<4>()?);
         let (size, start) = if short == 1 {
@@ -212,82 +273,101 @@ pub fn defragment(from: &Path, to: &Path) -> io::Result<u64> {
             (short, 8)
         };
         // Cut off by a crash, or a length that was never filled in.
-        if size < start || at + size > length {
-            break;
+        if size < start || size > length - at {
+            return Ok(None);
         }
         if name == *b"moov" || name == *b"moof" {
+            if size > MOST_TABLE {
+                return Err(broken("a table is too long"));
+            }
             let mut content = vec![0; (size - start) as usize];
-            input.seek(SeekFrom::Start(at + start))?;
-            input.read_exact(&mut content)?;
+            self.input.seek(SeekFrom::Start(at + start))?;
+            self.input.read_exact(&mut content)?;
             if name == *b"moov" {
-                tracks = read_tracks(&content)?;
-                moov = content;
+                self.tracks = read_tracks(&content)?;
+                self.moov = content;
             } else {
-                let (runs, end) = read_fragment(&content, at, &tracks)?;
+                let (runs, end) = read_fragment(&content, at, &self.tracks)?;
                 if end > length {
-                    break;
+                    return Ok(None);
                 }
-                for Run {
-                    track: id,
-                    chunk,
-                    samples,
-                } in runs
-                {
-                    if let Some(track) = tracks.get_mut(&id) {
-                        order.push((id, track.chunks.len()));
-                        track.chunks.push(chunk);
-                        track.samples.extend(samples);
+                for run in runs {
+                    if let Some(track) = self.tracks.get_mut(&run.track) {
+                        self.order.push((run.track, track.chunks.len()));
+                        track.chunks.push(run.chunk);
+                        track.samples.extend(run.samples);
                     }
                 }
             }
         }
-        at += size;
-    }
-    if order.is_empty() {
-        return Ok(0);
+        Ok(Some((name, at + size)))
     }
 
-    let mut output = File::create_new(to)?;
-    output.write_all(&write_box(b"ftyp", b"mp42\0\0\0\0mp41isom"))?;
-    // The long form of the length, for films of more than 4 GB.
-    let bytes: u64 = tracks
-        .values()
-        .flat_map(|track| &track.chunks)
-        .map(|chunk| chunk.bytes)
-        .sum();
-    output.write_all(
-        &[
-            &1u32.to_be_bytes()[..],
-            b"mdat",
-            &(bytes + 16).to_be_bytes(),
-        ]
-        .concat(),
-    )?;
-    let mut place = output.stream_position()?;
-    let mut buffer = vec![0; 1 << 20];
-    for (id, index) in order {
-        let Some(chunk) = tracks
-            .get_mut(&id)
-            .and_then(|track| track.chunks.get_mut(index))
-        else {
-            continue;
-        };
-        input.seek(SeekFrom::Start(chunk.offset))?;
-        let mut left = chunk.bytes;
-        while left > 0 {
-            let part = &mut buffer[..left.min(1 << 20) as usize];
-            input.read_exact(part)?;
-            output.write_all(part)?;
-            left -= part.len() as u64;
+    pub fn pictures(&self) -> io::Result<u64> {
+        let mut pictures = 0;
+        for (_, trak) in children(&self.moov)?
+            .into_iter()
+            .filter(|(name, _)| name == b"trak")
+        {
+            if is_video(child(trak, b"mdia")?)? {
+                pictures += self
+                    .tracks
+                    .get(&track_id(trak)?)
+                    .map_or(0, |track| track.samples.len() as u64);
+            }
         }
-        chunk.offset = place;
-        place += chunk.bytes;
+        Ok(pictures)
     }
-    let (moov, pictures) = write_moov(&moov, &tracks)?;
-    output.write_all(&moov)?;
-    // The growing file is deleted next, so this one has to be on the disk.
-    output.sync_all()?;
-    Ok(pictures)
+
+    /// Writes an ordinary MP4 to the new file `to`.
+    pub fn write(&mut self, to: &Path) -> io::Result<()> {
+        let Self {
+            input,
+            moov,
+            tracks,
+            order,
+            ..
+        } = self;
+        let mut output = File::create_new(to)?;
+        output.write_all(&write_box(b"ftyp", b"mp42\0\0\0\0mp41isom"))?;
+        // The long form of the length, for films of more than 4 GB.
+        let bytes: u64 = tracks
+            .values()
+            .flat_map(|track| &track.chunks)
+            .map(|chunk| chunk.bytes)
+            .sum();
+        output.write_all(&1u32.to_be_bytes())?;
+        output.write_all(b"mdat")?;
+        output.write_all(&(bytes + 16).to_be_bytes())?;
+        let mut place = output.stream_position()?;
+        let mut buffer = vec![0; 1 << 20];
+        for (id, index) in order {
+            let Some(chunk) = tracks
+                .get_mut(id)
+                .and_then(|track| track.chunks.get_mut(*index))
+            else {
+                continue;
+            };
+            input.seek(SeekFrom::Start(chunk.offset))?;
+            let mut left = chunk.bytes;
+            while left > 0 {
+                let part = &mut buffer[..left.min(1 << 20) as usize];
+                input.read_exact(part)?;
+                output.write_all(part)?;
+                left -= part.len() as u64;
+            }
+            chunk.place = place;
+            place += chunk.bytes;
+        }
+        output.write_all(&write_moov(moov, tracks)?)?;
+        // The growing file is deleted next, so this one has to be on the disk.
+        output.sync_all()
+    }
+}
+
+/// Whether an mdia box describes pictures.
+fn is_video(mdia: &[u8]) -> io::Result<bool> {
+    Ok(child(mdia, b"hdlr")?.get(8..12) == Some(b"vide"))
 }
 
 fn read_tracks(moov: &[u8]) -> io::Result<HashMap<u32, Track>> {
@@ -355,14 +435,16 @@ fn with_duration(head: &[u8], duration: u64, is_track: bool) -> io::Result<Vec<u
     Ok(head)
 }
 
-fn write_moov(old: &[u8], tracks: &HashMap<u32, Track>) -> io::Result<(Vec<u8>, u64)> {
+fn write_moov(old: &[u8], tracks: &HashMap<u32, Track>) -> io::Result<Vec<u8>> {
     let head = child(old, b"mvhd")?;
     let scale = time_scale(head)? as u64;
-    let (mut longest, mut pictures, mut content) = (0, 0, Vec::new());
+    let (mut longest, mut content) = (0, Vec::new());
     for (name, part) in children(old)? {
         match &name {
             b"trak" => {
-                let track = &tracks[&track_id(part)?];
+                let track = tracks
+                    .get(&track_id(part)?)
+                    .ok_or_else(|| broken("a track is unknown"))?;
                 let mdia = child(part, b"mdia")?;
                 let own_scale = time_scale(child(mdia, b"mdhd")?)? as u64;
                 let duration: u64 = track
@@ -372,10 +454,6 @@ fn write_moov(old: &[u8], tracks: &HashMap<u32, Track>) -> io::Result<(Vec<u8>, 
                     .sum();
                 let in_film = (duration * scale).div_ceil(own_scale);
                 longest = longest.max(in_film);
-                let video = child(mdia, b"hdlr")?.get(8..12) == Some(b"vide");
-                if video {
-                    pictures += track.samples.len() as u64;
-                }
                 let mut trak = Vec::new();
                 for (name, part) in children(part)? {
                     trak.extend(match &name {
@@ -393,7 +471,7 @@ fn write_moov(old: &[u8], tracks: &HashMap<u32, Track>) -> io::Result<(Vec<u8>, 
     }
     let mut all = write_box(b"mvhd", &with_duration(head, longest, false)?);
     all.extend(content);
-    Ok((write_box(b"moov", &all), pictures))
+    Ok(write_box(b"moov", &all))
 }
 
 fn write_mdia(old: &[u8], track: &Track, duration: u64) -> io::Result<Vec<u8>> {
@@ -469,8 +547,8 @@ fn write_tables(description: &[u8], track: &Track) -> Vec<u8> {
         .into_iter()
         .chain(samples.iter().map(|sample| sample.size));
     all.extend(write_table(b"stsz", 0, sizes));
-    let places = chunks.iter().map(|chunk| chunk.offset);
-    if chunks.iter().all(|chunk| chunk.offset <= u32::MAX as u64) {
+    let places = chunks.iter().map(|chunk| chunk.place);
+    if chunks.iter().all(|chunk| chunk.place <= u32::MAX as u64) {
         all.extend(write_table(
             b"stco",
             chunks.len(),
@@ -484,7 +562,7 @@ fn write_tables(description: &[u8], track: &Track) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn head(id: u32, scale: u32) -> Vec<u8> {
@@ -494,7 +572,8 @@ mod tests {
             .collect()
     }
 
-    fn film(fragments: u32) -> Vec<u8> {
+    /// A film of tiny fragments with two pictures each.
+    pub fn film(fragments: u32) -> Vec<u8> {
         let kind = [&[0; 8][..], b"vide", &[0; 12]].concat();
         let stbl = write_box(b"stbl", &write_box(b"stsd", b"codec"));
         let mdia = [
@@ -536,10 +615,12 @@ mod tests {
         // A crash in the middle of the last fragment.
         film.truncate(film.len() - 4);
         std::fs::write(&from, film)?;
-        let pictures = defragment(&from, &to);
+        let mut film = Film::read(&from)?;
+        film.write(&to)?;
+        assert_eq!((film.pictures()?, film.lost), (4, 0));
+        drop(film);
         let made = std::fs::read(&to);
         let _ = std::fs::remove_dir_all(&folder);
-        assert_eq!(pictures?, 4);
         let made = made?;
         assert_eq!(
             made[24..]

@@ -9,7 +9,7 @@ use windows::core::{Error, HSTRING, Interface, Result};
 
 use crate::gpu::Gpu;
 use crate::time::{RATE, tick, time_of_sample};
-use crate::track::{Frame, limit};
+use crate::track::Frame;
 
 const SOUND_BYTES: u32 = 192_000 / 8;
 
@@ -24,6 +24,7 @@ pub struct Writer {
     sink: IMFSinkWriter,
     video: u32,
     sound: u32,
+    size: (u32, u32),
     fps: u32,
     // The sink writer uses it, but does not say that it keeps it.
     _manager: IMFDXGIDeviceManager,
@@ -69,6 +70,7 @@ impl Writer {
                 sink,
                 video,
                 sound,
+                size: settings.size,
                 fps: settings.fps,
                 _manager: manager,
             })
@@ -99,6 +101,10 @@ impl Writer {
         })
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     pub fn fps(&self) -> u32 {
         self.fps
     }
@@ -119,7 +125,7 @@ impl Writer {
         let bytes: Vec<u8> = frames
             .iter()
             .flatten()
-            .flat_map(|&value| ((limit(value) * 32767.0).round() as i16).to_le_bytes())
+            .flat_map(|&value| ((value.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
             .collect();
         let start = time_of_sample(at);
         unsafe {

@@ -39,6 +39,8 @@ pub struct Source {
     quit: AtomicBool,
     /// The default device changed, or one came or went.
     changed: AtomicBool,
+    /// The default microphone was recorded in place of the chosen one for some time.
+    replaced: AtomicBool,
     wake: Signal,
     peak: AtomicU32,
     peak_time: AtomicI64,
@@ -53,6 +55,7 @@ impl Source {
             on: AtomicBool::new(on),
             quit: AtomicBool::new(false),
             changed: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
             wake: Signal::new()?,
             peak: AtomicU32::new(0),
             peak_time: AtomicI64::new(0),
@@ -68,6 +71,10 @@ impl Source {
     pub fn quit(&self) {
         self.quit.store(true, Ordering::Release);
         self.wake.set();
+    }
+
+    pub fn was_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     pub fn track(&self) -> MutexGuard<'_, Track> {
@@ -125,6 +132,7 @@ impl Source {
         let mut device: Option<Device> = None;
         let mut frames = Vec::new();
         let (mut missing_since, mut told) = (None, false);
+        let mut chosen_missing = false;
         while !self.quit.load(Ordering::Acquire) {
             if !self.on.load(Ordering::Acquire) {
                 if device.take().is_some() {
@@ -138,7 +146,7 @@ impl Source {
                 self.wake.wait(None);
                 continue;
             }
-            // Someone who uses the default device wants the new default one.
+            // Someone who uses the default device wants the new default one, or the chosen one back.
             if self.changed.swap(false, Ordering::AcqRel)
                 && device.as_ref().is_some_and(|device| device.default)
             {
@@ -161,6 +169,13 @@ impl Source {
             };
             let Err(error) = result else {
                 (missing_since, told) = (None, false);
+                // Another microphone hears other things, so this must not happen in silence.
+                let replaced = self.id.is_some() && device.as_ref().is_some_and(|new| new.default);
+                if replaced && !chosen_missing {
+                    self.replaced.store(true, Ordering::Release);
+                    lost(REPLACED.into());
+                }
+                chosen_missing = replaced;
                 self.wake.wait(Some(LOOK));
                 continue;
             };
@@ -180,6 +195,9 @@ impl Source {
         }
     }
 }
+
+const REPLACED: &str =
+    "the one you chose is not connected, so the default one is recorded until it is back";
 
 fn why(microphone: bool, error: &Error) -> String {
     let what = if microphone {
@@ -309,8 +327,15 @@ struct Listener {
 }
 
 impl IMMNotificationClient_Impl for Listener_Impl {
-    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
-        // Only ends the wait of someone without a device; a working one is not touched.
+    fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> Result<()> {
+        // The chosen microphone is back. Anything else only ends the wait of someone without a
+        // device; a working one is not touched.
+        let chosen = self.source.id.as_deref();
+        if state == DEVICE_STATE_ACTIVE
+            && chosen.is_some_and(|chosen| unsafe { id.to_string() }.is_ok_and(|id| id == chosen))
+        {
+            self.source.changed.store(true, Ordering::Release);
+        }
         self.source.wake.set();
         Ok(())
     }

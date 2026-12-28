@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use files::recover;
+pub use files::{recover, recover_all};
 pub use sound::microphones;
 
 /// Physical pixels of the virtual desktop.
@@ -80,7 +80,8 @@ pub enum Event {
     /// Recording runs; the time of the film starts here.
     Started,
     /// This sound cannot be had now. The film goes on with silence, and the sound comes back by
-    /// itself when a device is there again.
+    /// itself when a device is there again. Also told when the chosen microphone is missing and
+    /// the default one is recorded instead; `why` says so.
     SoundLost {
         microphone: bool,
         why: String,
@@ -96,6 +97,17 @@ pub enum Event {
         why: String,
         saved: Option<PathBuf>,
     },
+}
+
+/// What became of a recording that a crash left behind, see [`recover_all`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovered {
+    /// A finished film. The note tells if it is in another folder or not complete.
+    Saved { file: PathBuf, note: Option<String> },
+    /// It could not be put anywhere now. The next start tries again.
+    Waiting { file: PathBuf, why: String },
+    /// Nothing in it can be read. The file is kept and not tried again.
+    Damaged { file: PathBuf, why: String },
 }
 
 /// A running recording. The last event is Stopped, Discarded or Failed.

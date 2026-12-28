@@ -5,6 +5,12 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 
 pub const SECOND: i64 = 10_000_000;
 pub const RATE: i64 = 48_000;
+/// Sound is mixed this long after it was heard, when packets of slow devices have arrived too.
+pub const SOUND_DELAY: i64 = SECOND / 4;
+/// Pictures reach us a few milliseconds after their time stamp.
+pub const PICTURE_DELAY: i64 = SECOND / 125;
+/// Further behind than this the computer slept or cannot keep up; that time is left out.
+pub const TOO_LATE: i64 = 3 * SECOND;
 
 pub fn now() -> i64 {
     let (mut count, mut per_second) = (0, 0);
@@ -56,6 +62,21 @@ pub struct Stretch {
     pub until_cut: i64,
 }
 
+/// What the recorder has to do now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// Time was left out; ask again.
+    Skipped,
+    /// Write the picture of this real time.
+    Write(i64),
+    /// Nothing is due for this long.
+    Wait(i64),
+    Paused,
+    /// All pictures are written, the last sound is still to come.
+    Drain,
+    Done,
+}
+
 /// Which real time each moment of the film shows. Pictures and sound both ask here,
 /// so a pause takes exactly the same time out of both.
 #[derive(Default)]
@@ -63,6 +84,10 @@ pub struct Timeline {
     pieces: Vec<Piece>,
     paused: bool,
     ended: bool,
+    /// Where the next picture goes; everything before is in the file.
+    written: i64,
+    /// Time left out because the computer slept or could not keep up.
+    missing: i64,
 }
 
 impl Timeline {
@@ -102,9 +127,68 @@ impl Timeline {
         self.ended = true;
     }
 
+    /// Ends the running piece. If the computer has just slept, the recorder had no chance yet to
+    /// leave that time out, so it is done here.
     fn close(&mut self, now: i64) {
+        if self.cut(now) {
+            return;
+        }
         if let Some(last) = self.pieces.last_mut() {
             last.length = Some(last.length_at(now));
+        }
+    }
+
+    /// Cuts the film at the last written picture if that is too long ago.
+    fn cut(&mut self, now: i64) -> bool {
+        let late = self.position(now) - self.written;
+        let Some(index) = self.find(self.written).filter(|_| late > TOO_LATE) else {
+            return false;
+        };
+        self.pieces.truncate(index + 1);
+        let piece = &mut self.pieces[index];
+        piece.length = Some(self.written - piece.out);
+        self.missing += late;
+        true
+    }
+
+    /// Leaves out the time since the last written picture if that is too much to catch up with.
+    fn skip(&mut self, now: i64) -> bool {
+        let running = self
+            .pieces
+            .last()
+            .is_some_and(|piece| piece.length.is_none());
+        let skipped = running && self.cut(now);
+        if skipped {
+            self.pieces.push(Piece {
+                out: self.written,
+                real: now,
+                length: None,
+            });
+        }
+        skipped
+    }
+
+    /// Tells that all pictures before `out` are written.
+    pub fn wrote(&mut self, out: i64) {
+        self.written = out;
+    }
+
+    pub fn missing(&self) -> i64 {
+        self.missing
+    }
+
+    pub fn step(&mut self, now: i64) -> Step {
+        if self.skip(now) {
+            return Step::Skipped;
+        }
+        match self.real(self.written) {
+            Some(real) if now >= real + PICTURE_DELAY => Step::Write(real),
+            Some(real) => Step::Wait(real + PICTURE_DELAY - now),
+            None if !self.ended => Step::Paused,
+            // Even a recording stopped at once has one picture; a file without any is none.
+            None if self.written == 0 => Step::Write(now),
+            None if self.position(now - SOUND_DELAY) < self.position(i64::MAX / 4) => Step::Drain,
+            None => Step::Done,
         }
     }
 
@@ -133,27 +217,6 @@ impl Timeline {
             .length
             .is_none_or(|length| into < length)
             .then_some(piece.real + into)
-    }
-
-    /// Leaves out the time from `out` until now: the computer slept, or could not keep up.
-    /// Only a running recording can skip.
-    pub fn skip(&mut self, out: i64, now: i64) -> bool {
-        let running = self
-            .pieces
-            .last()
-            .is_some_and(|piece| piece.length.is_none());
-        let Some(index) = self.find(out).filter(|_| running) else {
-            return false;
-        };
-        self.pieces.truncate(index + 1);
-        let piece = &mut self.pieces[index];
-        piece.length = Some(out - piece.out);
-        self.pieces.push(Piece {
-            out,
-            real: now,
-            length: None,
-        });
-        true
     }
 
     /// Splits `count` film samples from `from` at the cuts.
@@ -242,15 +305,22 @@ mod tests {
         assert_eq!(line.stretches(3 * RATE, 5)[0].real, None);
     }
 
-    #[test]
-    fn sleep_is_left_out() {
-        let mut line = Timeline::default();
-        line.begin(0);
-        assert!(line.skip(4 * SECOND, 900 * SECOND));
-        assert_eq!(line.position(901 * SECOND), 5 * SECOND);
-        assert_eq!(line.real(4 * SECOND), Some(900 * SECOND));
-        line.pause(901 * SECOND);
-        assert!(!line.skip(5 * SECOND, 2000 * SECOND));
+    /// Runs the recorder's loop on a made-up clock until the end; returns the pictures.
+    fn run(line: &mut Timeline, mut now: i64, mut pictures: i64) -> i64 {
+        for _ in 0..10_000 {
+            match line.step(now) {
+                Step::Skipped => {}
+                Step::Write(_) => {
+                    pictures += 1;
+                    line.wrote(tick(pictures, 60));
+                }
+                Step::Wait(time) => now += time,
+                Step::Drain => now += SOUND_DELAY / 4,
+                Step::Paused => panic!("a stopped recording waits"),
+                Step::Done => return pictures,
+            }
+        }
+        panic!("no end after {pictures} pictures");
     }
 
     #[test]
@@ -258,7 +328,60 @@ mod tests {
         let mut line = Timeline::default();
         line.end(5);
         line.begin(10);
-        assert_eq!(line.position(100), 0);
-        assert_eq!(line.real(0), None);
+        assert_eq!(run(&mut line, 10, 0), 1);
+
+        let mut line = Timeline::default();
+        line.pause(1);
+        line.begin(10);
+        assert_eq!(line.step(20), Step::Paused);
+        line.end(30);
+        assert_eq!(run(&mut line, 30, 0), 1);
+    }
+
+    /// Two seconds of film, then eight hours of sleep.
+    fn slept() -> (Timeline, i64) {
+        let mut line = Timeline::default();
+        line.begin(0);
+        line.wrote(2 * SECOND);
+        (line, 8 * 3600 * SECOND)
+    }
+
+    #[test]
+    fn sleep_is_left_out() {
+        let (mut line, now) = slept();
+        assert_eq!(line.step(now), Step::Skipped);
+        assert_eq!(line.missing(), now - 2 * SECOND);
+        assert_eq!(line.position(now + SECOND), 3 * SECOND);
+        assert_eq!(line.real(2 * SECOND), Some(now));
+        line.end(now + SECOND);
+        assert_eq!(run(&mut line, now + SECOND, 120), 180);
+    }
+
+    #[test]
+    fn stop_or_pause_right_after_sleep() {
+        let (mut line, now) = slept();
+        line.end(now);
+        assert_eq!(run(&mut line, now, 120), 120);
+
+        let (mut line, now) = slept();
+        line.pause(now);
+        assert_eq!(line.position(now), 2 * SECOND);
+        assert_eq!(line.step(now), Step::Paused);
+        line.resume(now + SECOND);
+        line.end(now + 2 * SECOND);
+        assert_eq!(run(&mut line, now + 2 * SECOND, 120), 180);
+    }
+
+    /// A long pause is not lateness, even with a last picture still to be written.
+    #[test]
+    fn long_pause_loses_nothing() {
+        let mut line = Timeline::default();
+        line.begin(0);
+        line.wrote(tick(119, 60));
+        line.pause(2 * SECOND);
+        line.resume(900 * SECOND);
+        line.end(901 * SECOND);
+        assert_eq!(run(&mut line, 901 * SECOND, 119), 180);
+        assert_eq!(line.missing(), 0);
     }
 }
