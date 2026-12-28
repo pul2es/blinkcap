@@ -1,0 +1,18 @@
+# Which licences may be in Blinkcap; read by cargo-about, which scripts/licences.ps1 runs. Of a
+# choice of licences the first one here is taken: Apache-2.0 has one text for all, MIT one for each
+# author.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+targets = ["x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# Our own crates.
+private = { ignore = true }
