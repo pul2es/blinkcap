@@ -53,7 +53,13 @@ fn main() {
     if let Some(code) = blinkcap_system::run_command(args.clone()) {
         std::process::exit(code);
     }
-    std::panic::set_hook(Box::new(|i| note(&i.to_string())));
+    std::panic::set_hook(Box::new(|i| {
+        note(&i.to_string());
+        // The app ends with its main thread, and then nobody would answer the key.
+        if std::thread::current().name() == Some("main") {
+            let _ = blinkcap_system::print_screen::give_back();
+        }
+    }));
     if args.first().is_some_and(|a| a == "--scenes") {
         let dir = args.get(1).cloned().unwrap_or_else(|| "scenes".into());
         if let Err(e) = scenes::paint(dir.as_ref()) {

@@ -4,8 +4,12 @@
 use std::{
     io::Write as _,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use blinkcap_system::{files, settings::Format};
@@ -22,6 +26,10 @@ use windows::{
             DataExchange::*,
             Memory::*,
             Ole::{CF_DIB, CF_UNICODETEXT},
+            Threading::{CreateEventW, INFINITE, SetEvent},
+        },
+        UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
         },
     },
     core::{Error, w},
@@ -31,7 +39,11 @@ use windows_core::PCWSTR;
 use crate::{gfx::Image, win};
 
 pub enum Job {
-    Copy(Image),
+    Copy {
+        picture: Image,
+        /// Marks may still come over it: it must not stay in the clipboard history.
+        passing: bool,
+    },
     Save {
         picture: Image,
         copy: bool,
@@ -48,7 +60,32 @@ pub enum Told {
     SaveFailed { why: String, copied: bool },
 }
 
+/// How many are not done yet.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits for them, but not for ever.
+pub fn settle(limit: Duration) {
+    let since = Instant::now();
+    while OPEN.load(Ordering::SeqCst) > 0 && since.elapsed() < limit {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Set when there is a job.
+#[derive(Clone, Copy)]
+struct Flag(isize);
+
+impl Flag {
+    fn handle(self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+    fn raise(self) {
+        let _ = unsafe { SetEvent(self.handle()) };
+    }
+}
+
 pub struct Outputs {
+    flag: Flag,
     jobs: Option<Sender<Job>>,
     pub told: Receiver<Told>,
     thread: Option<thread::JoinHandle<()>>,
@@ -58,20 +95,23 @@ impl Outputs {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
         let (jobs, get) = channel::<Job>();
         let (tell, told) = channel();
+        let flag = Flag(
+            unsafe { CreateEventW(None, false, false, None) }.map_or(0, |h| h.0 as isize),
+        );
         let thread = thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             // The clipboard wants an owner.
-            let owner = win::make(win::Sort::Hidden, w!("Blinkcap clipboard")).ok();
-            while let Ok(job) = get.recv() {
+            let owner = win::make(win::Sort::Alone, w!("Blinkcap clipboard")).ok();
+            while let Some(job) = wait(&get, flag) {
                 let say = |t| {
                     let _ = tell.send(t);
                     wake();
                 };
                 match job {
-                    Job::Copy(i) => {
-                        if let Err(e) = copy(owner, &i, None) {
+                    Job::Copy { picture, passing } => {
+                        if let Err(e) = copy(owner, &picture, None, passing) {
                             say(Told::CopyFailed(e));
                         }
                     }
@@ -83,20 +123,30 @@ impl Outputs {
                         number,
                     } => {
                         let png = png(&picture);
-                        let copied = also && copy(owner, &picture, Some(&png)).is_ok();
+                        let done = if also {
+                            copy(owner, &picture, Some(&png), false)
+                        } else {
+                            Ok(())
+                        };
+                        let copied = also && done.is_ok();
                         let bytes = match format {
                             Format::Png => Ok(png),
                             Format::Jpeg => jpeg(&picture).map_err(|e| e.message()),
                         };
+                        if let Err(e) = done {
+                            say(Told::CopyFailed(e));
+                        }
                         say(match bytes.and_then(|b| save(&dir, format, &b)) {
                             Ok(file) => Told::Saved { number, file },
                             Err(why) => Told::SaveFailed { why, copied },
                         });
                     }
                 }
+                OPEN.fetch_sub(1, Ordering::SeqCst);
             }
         });
         Self {
+            flag,
             jobs: Some(jobs),
             told,
             thread: Some(thread),
@@ -105,16 +155,39 @@ impl Outputs {
 
     pub fn ask(&self, job: Job) {
         if let Some(j) = &self.jobs {
+            OPEN.fetch_add(1, Ordering::SeqCst);
             let _ = j.send(job);
+            self.flag.raise();
         }
     }
 
     /// Waits for what was asked for.
     pub fn finish(&mut self) {
         self.jobs = None;
+        self.flag.raise();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// The next job. Meanwhile the window of this thread answers: other programs tell the owner of the
+/// clipboard when they empty it, and would hang otherwise.
+fn wait(get: &Receiver<Job>, flag: Flag) -> Option<Job> {
+    loop {
+        match get.try_recv() {
+            Ok(job) => return Some(job),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+        unsafe {
+            MsgWaitForMultipleObjects(Some(&[flag.handle()]), false, INFINITE, QS_ALLINPUT);
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&m);
+            }
+        }
+        while win::next().is_some() {}
     }
 }
 
@@ -290,7 +363,7 @@ fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-fn copy(owner: Option<HWND>, i: &Image, ready: Option<&[u8]>) -> Result<(), String> {
+fn copy(owner: Option<HWND>, i: &Image, ready: Option<&[u8]>, passing: bool) -> Result<(), String> {
     // For trying the app without taking what the user has copied.
     if cfg!(debug_assertions) && std::env::var_os("BLINKCAP_NO_CLIPBOARD").is_some() {
         return Ok(());
@@ -325,7 +398,15 @@ fn copy(owner: Option<HWND>, i: &Image, ready: Option<&[u8]>) -> Result<(), Stri
     let _held = Clipboard::open(owner)?;
     unsafe { EmptyClipboard() }.map_err(|e| e.message())?;
     put(png_format, png_bytes)?;
-    put(CF_DIB.0.into(), &dib)
+    put(CF_DIB.0.into(), &dib)?;
+    // Never to other computers. Older Windows does not know the words and takes no notice.
+    let no = 0u32.to_ne_bytes();
+    let named = |name| unsafe { RegisterClipboardFormatW(name) };
+    let _ = put(named(w!("CanUploadToCloudClipboard")), &no);
+    if passing {
+        let _ = put(named(w!("CanIncludeInClipboardHistory")), &no);
+    }
+    Ok(())
 }
 
 pub fn clipboard_text() -> Option<String> {

@@ -222,6 +222,11 @@ impl Gfx {
         }
     }
 
+    /// The graphics card went away, or its driver was changed.
+    pub fn is_lost(&self) -> bool {
+        unsafe { self.d3d.GetDeviceRemovedReason() }.is_err()
+    }
+
     pub fn resize(&self, s: &mut Surface, w: u32, h: u32) -> Result<()> {
         if (s.w, s.h) == (w.max(1), h.max(1)) {
             return Ok(());

@@ -29,7 +29,8 @@ pub struct RecordBar {
     pub time: Duration,
     pub paused: bool,
     pub levels: (f32, f32),
-    pub ending: bool,
+    /// What is happening after the last click.
+    pub ending: Option<&'static str>,
     ticked: Option<Instant>,
 }
 
@@ -87,7 +88,7 @@ impl RecordBar {
             time: Duration::ZERO,
             paused: false,
             levels: (0., 0.),
-            ending: false,
+            ending: None,
             ticked: None,
         };
         bar.panel.dirty = !count;
@@ -151,6 +152,20 @@ impl RecordBar {
                 self.panel.state.hand(l).unwrap_or(Hand::Open)
             });
         }
+    }
+
+    /// The mouse was taken away.
+    pub fn let_go(&mut self) {
+        self.hold = None;
+        self.panel.state.down = None;
+        self.panel.dirty = true;
+    }
+
+    /// Back onto a screen that is there.
+    pub fn stay_seen(&mut self) {
+        let q = self.panel.place;
+        self.panel.move_to(q.within(free_place(q.middle())));
+        self.panel.dirty = true;
     }
 
     pub fn down(&mut self, at: P) {
@@ -231,7 +246,7 @@ impl RecordBar {
             ui.line(x, y + 8.);
             x += 6.;
             ui.button(&Button::icon(("bin", 0), "trash", "Discard"), p(x, y));
-            let stop = Button::word(("stop", 0), "stop-fill", if ending { "Saving" } else { "Stop" }).kind(Kind::Red);
+            let stop = Button::word(("stop", 0), "stop-fill", ending.unwrap_or("Stop")).kind(Kind::Red);
             let w = ui.button_wide(&stop);
             ui.button(&stop, p(q.right() - 6. - w, y));
             if beat < 260 && !paused && ui.lively {

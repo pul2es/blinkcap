@@ -187,6 +187,8 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // A recording is safe as it is; the next start makes a usual file of it.
                 if wp.0 != 0 {
                     say(h, Said::Ending);
+                    // After this returns Windows may end the app at any time.
+                    crate::output::settle(std::time::Duration::from_secs(3));
                 }
             }
             WM_ERASEBKGND => return LRESULT(1),
@@ -284,6 +286,8 @@ pub fn register() {
 pub enum Sort {
     /// Gets messages, is never seen.
     Hidden,
+    /// The same, and messages to all programs pass it by.
+    Alone,
     /// Freezes a screen and takes the keyboard.
     Overlay,
     /// Only seen; clicks go through it.
@@ -303,7 +307,7 @@ pub fn make(sort: Sort, title: PCWSTR) -> Result<HWND> {
     let bare = WS_EX_NOREDIRECTIONBITMAP;
     let float = bare | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     let ex = match sort {
-        Sort::Hidden => WS_EX_TOOLWINDOW,
+        Sort::Hidden | Sort::Alone => WS_EX_TOOLWINDOW,
         Sort::Overlay | Sort::Menu => float,
         Sort::Seen => float | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
         Sort::Touched => float | WS_EX_NOACTIVATE,
@@ -324,12 +328,12 @@ pub fn make(sort: Sort, title: PCWSTR) -> Result<HWND> {
             0,
             1,
             1,
-            None,
+            (sort == Sort::Alone).then_some(HWND_MESSAGE),
             None,
             Some(instance()),
             None,
         )?;
-        if !matches!(sort, Sort::Settings | Sort::Hidden) {
+        if !matches!(sort, Sort::Settings | Sort::Hidden | Sort::Alone) {
             flag(h, DWMWA_TRANSITIONS_FORCEDISABLED.0, 1);
             flag(h, DWMWA_EXCLUDED_FROM_PEEK.0, 1);
             // BLINKCAP_VISIBLE lets other programs take pictures of the app for its page.

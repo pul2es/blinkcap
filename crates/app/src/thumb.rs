@@ -220,6 +220,12 @@ impl Thumb {
         self.panel.dirty = true;
     }
 
+    /// The mouse was taken away.
+    pub fn let_go(&mut self) {
+        self.press = None;
+        self.panel.state.down = None;
+    }
+
     pub fn up(&mut self, at: P) -> Option<Asked> {
         self.panel.dirty = true;
         let pressed = self.press.take().is_some();

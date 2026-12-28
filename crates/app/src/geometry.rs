@@ -87,6 +87,14 @@ impl R {
         let (x, y) = (self.x.round(), self.y.round());
         r(x, y, self.right().round() - x, self.bottom().round() - y)
     }
+    /// Moved into `o`, as far as it fits.
+    pub fn within(self, o: R) -> R {
+        R {
+            x: self.x.min(o.right() - self.w).max(o.x),
+            y: self.y.min(o.bottom() - self.h).max(o.y),
+            ..self
+        }
+    }
     pub fn blend(self, to: R, t: f32) -> R {
         let m = |a: f32, b: f32| a + (b - a) * t;
         r(

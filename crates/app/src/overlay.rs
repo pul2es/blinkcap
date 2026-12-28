@@ -55,6 +55,11 @@ enum Drag {
     Carry { which: usize, was: P, from: P },
 }
 
+enum Step {
+    Added,
+    Moved { which: usize, was: P },
+}
+
 pub enum Want {
     /// Closed, nothing more to do.
     Nothing,
@@ -63,6 +68,8 @@ pub enum Want {
     Done { picture: Image, area: R },
     Record { area: R, window: Option<isize>, whole: bool },
     Settings,
+    /// The picture could not be made; the overlay is still open.
+    Failed,
     /// Something in the settings was changed here.
     Keep,
 }
@@ -90,6 +97,8 @@ pub struct Overlay {
     /// The frozen pictures, for the loupe while the screens are painted.
     shots: Vec<(R, ID2D1Bitmap1)>,
     marks: Vec<Mark>,
+    /// What Undo takes back, the last one first.
+    steps: Vec<Step>,
     tool: Tool,
     ink: usize,
     words: Option<(P, Field)>,
@@ -97,6 +106,8 @@ pub struct Overlay {
     since: Instant,
     pub levels: (f32, f32),
     pub dirty: bool,
+    /// Not every screen could be prepared.
+    broken: bool,
 }
 
 const SIDES: [&str; 8] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -124,6 +135,7 @@ impl Overlay {
             start: P::default(),
             shots: vec![],
             marks: vec![],
+            steps: vec![],
             tool: Tool::Arrow,
             ink: 0,
             words: None,
@@ -131,6 +143,7 @@ impl Overlay {
             since: Instant::now(),
             levels: (0., 0.),
             dirty: false,
+            broken: false,
         };
         o.rebuild()?;
         Ok(o)
@@ -138,6 +151,7 @@ impl Overlay {
 
     /// The screens changed.
     pub fn rebuild(&mut self) -> Result<()> {
+        self.broken = true;
         self.close();
         for s in self.screens.drain(..) {
             unsafe {
@@ -170,6 +184,7 @@ impl Overlay {
                 shot: None,
             });
         }
+        self.broken = self.screens.is_empty();
         Ok(())
     }
 
@@ -178,7 +193,7 @@ impl Overlay {
         let now = freeze::displays(&self.g);
         now.len() != self.screens.len()
             || now.iter().zip(&self.screens).any(|(a, b)| {
-                (a.place, a.scale, a.monitor) != (b.display.place, b.display.scale, b.display.monitor)
+                !a.is_like(&b.display)
             })
     }
 
@@ -232,9 +247,16 @@ impl Overlay {
             return Ok(());
         }
         self.close();
+        if self.broken {
+            self.rebuild()?;
+            if self.broken {
+                return Err(windows::core::Error::empty());
+            }
+        }
         self.mouse = win::mouse();
         self.pointer = Pointer::now();
         for s in &mut self.screens {
+            s.display.refresh();
             s.shot = Some(freeze::shoot(&self.g, &s.display)?);
         }
         self.shots = self
@@ -294,6 +316,7 @@ impl Overlay {
         self.phase = Phase::Aim;
         self.drag = Drag::None;
         self.marks.clear();
+        self.steps.clear();
         self.words = None;
         self.copied = false;
         self.window = None;
@@ -380,6 +403,18 @@ impl Overlay {
         })
     }
 
+    /// The pointer cannot leave the last pixel of a screen, which would be missing then.
+    fn to_the_edge(&self, a: P, b: P) -> (P, P) {
+        let out = |q: P, o: P| {
+            let s = self.whole_screen(q);
+            p(
+                if q.x >= o.x && q.x == s.right() - 1. { q.x + 1. } else { q.x },
+                if q.y >= o.y && q.y == s.bottom() - 1. { q.y + 1. } else { q.y },
+            )
+        };
+        (out(a, b), out(b, a))
+    }
+
     fn choose(&mut self, set: &Settings) -> Want {
         self.area = self.area.whole();
         self.phase = Phase::Mark;
@@ -394,13 +429,18 @@ impl Overlay {
             })
             .unwrap_or(0);
         if self.video {
+            // A film shows one screen.
+            if self.window.is_none() {
+                self.area = self.area.meet(self.screens[self.home].display.place);
+            }
             return Want::Keep;
         }
         if set.after == After::Finish {
             return self.done(set);
         }
-        self.copied = true;
-        self.picture(set).map_or(Want::Keep, Want::Copy)
+        let picture = self.picture(set);
+        self.copied = picture.is_some();
+        picture.map_or(Want::Failed, Want::Copy)
     }
 
     /// The chosen area with its marks.
@@ -456,11 +496,13 @@ impl Overlay {
                 picture,
                 area: self.area,
             },
-            None => {
-                self.close();
-                Want::Nothing
-            }
+            None => Want::Failed,
         }
+    }
+
+    pub fn not_copied(&mut self) {
+        self.copied = false;
+        self.dirty = true;
     }
 
     // ---- marks ----
@@ -471,8 +513,33 @@ impl Overlay {
             if !s.trim().is_empty() {
                 let mark = self.mark(Shape::Text(at, s.to_owned()));
                 self.marks.push(mark);
+                self.steps.push(Step::Added);
             }
             self.dirty = true;
+        }
+    }
+
+    fn undo(&mut self) {
+        if self.words.take().is_some() {
+            return;
+        }
+        match self.steps.pop() {
+            Some(Step::Added) => {
+                self.marks.pop();
+            }
+            Some(Step::Moved { which, was }) => self.carry(which, was),
+            None => {}
+        }
+    }
+
+    /// What lies under a blur changes as it moves.
+    fn carry(&mut self, i: usize, by: P) {
+        self.marks[i].by = by;
+        if matches!(self.marks[i].shape, Shape::Blur(..)) {
+            let new = self.blur(self.marks[i].place(&self.g));
+            if let Shape::Blur(_, b) = &mut self.marks[i].shape {
+                *b = new;
+            }
         }
     }
 
@@ -669,6 +736,10 @@ impl Overlay {
                 // Another program took the keyboard, for example by Alt Tab.
                 let now = unsafe { GetForegroundWindow() }.0 as isize;
                 if now != 0 && !self.owns(now) {
+                    if !self.marks.is_empty() || self.words.is_some() {
+                        // Not a minute of drawing lost for a window that came up.
+                        return Some(self.done(set));
+                    }
                     self.close();
                     return Some(Want::Nothing);
                 }
@@ -693,6 +764,7 @@ impl Overlay {
                     *moved = true;
                     let from = *from;
                     self.radius = 0.;
+                    let (from, at) = self.to_the_edge(from, at);
                     self.area = R::between(from, at);
                 }
                 self.dirty = true;
@@ -705,7 +777,11 @@ impl Overlay {
             }
             (Phase::Mark, Drag::Side { which, was, from }) => {
                 let q = pull(*was, which, at.sub(*from), 20.);
-                self.area = q.meet(self.desktop());
+                self.area = q.meet(if self.video {
+                    self.screens[self.home].display.place
+                } else {
+                    self.desktop()
+                });
                 self.radius = 0.;
                 self.window = None;
                 self.copied = false;
@@ -717,14 +793,7 @@ impl Overlay {
             }
             (Phase::Mark, Drag::Carry { which, was, from }) => {
                 let (i, by) = (*which, was.add(at.sub(*from)));
-                self.marks[i].by = by;
-                if matches!(self.marks[i].shape, Shape::Blur(..)) {
-                    let place = self.marks[i].place(&self.g);
-                    let new = self.blur(place);
-                    if let Shape::Blur(_, b) = &mut self.marks[i].shape {
-                        *b = new;
-                    }
-                }
+                self.carry(i, by);
                 self.dirty = true;
             }
             _ => {}
@@ -747,16 +816,23 @@ impl Overlay {
             }
             Drag::Side { .. } => {
                 if !self.video {
-                    self.copied = true;
-                    return self.picture(set).map(Want::Copy);
+                    let picture = self.picture(set);
+                    self.copied = picture.is_some();
+                    return Some(picture.map_or(Want::Failed, Want::Copy));
                 }
             }
             Drag::Draw => {
                 if self.marks.last().is_some_and(Self::small) {
                     self.marks.pop();
+                } else {
+                    self.steps.push(Step::Added);
                 }
             }
-            Drag::Carry { .. } => {}
+            Drag::Carry { which, was, .. } => {
+                if self.marks[which].by != was {
+                    self.steps.push(Step::Moved { which, was });
+                }
+            }
             Drag::None => return clicked.and_then(|id| self.click(id, set)),
         }
         None
@@ -784,7 +860,7 @@ impl Overlay {
                 Some(Want::Keep)
             }
             ("undo", _) => {
-                self.marks.pop();
+                self.undo();
                 None
             }
             ("done", _) => Some(self.done(set)),
@@ -833,6 +909,10 @@ impl Overlay {
             return None;
         }
         let marking = matches!(self.phase, Phase::Mark);
+        // Nothing else while the hand holds something.
+        if !matches!(self.drag, Drag::None) && k != VK_ESCAPE {
+            return None;
+        }
         if let Some(id) = self.state.focus
             && matches!(k, VK_RETURN | VK_SPACE)
         {
@@ -847,7 +927,7 @@ impl Overlay {
                             self.marks.pop();
                         }
                         Drag::Side { was, .. } => self.area = was,
-                        Drag::Carry { which, was, .. } => self.marks[which].by = was,
+                        Drag::Carry { which, was, .. } => self.carry(which, was),
                         _ => self.aim(self.mouse),
                     }
                     return None;
@@ -877,7 +957,7 @@ impl Overlay {
                 None
             }
             VK_Z if ctrl && marking => {
-                self.marks.pop();
+                self.undo();
                 None
             }
             VK_C | VK_S if ctrl && marking && !self.video && !again => Some(self.done(set)),
@@ -1261,7 +1341,7 @@ impl Overlay {
             ui.line(x, y + 8.);
             x += 6.;
             let undo = Button::icon(("undo", 0), "arrow-counter-clockwise", "Undo  Ctrl Z");
-            let kind = if self.marks.is_empty() { Kind::Dead } else { Kind::Plain };
+            let kind = if self.steps.is_empty() && self.words.is_none() { Kind::Dead } else { Kind::Plain };
             x += ui.button(&undo.kind(kind), p(x, y)) + 2.;
             x += ui.button(&Button::icon(("close", 0), "x", "Discard  Esc"), p(x, y)) + 6.;
         }
@@ -1294,5 +1374,42 @@ fn through(h: HWND, on: bool) {
         let both = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as i32;
         let was = GetWindowLongW(h, GWL_EXSTYLE);
         SetWindowLongW(h, GWL_EXSTYLE, if on { was | both } else { was & !both });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a graphics card, or the software one of Windows.
+    #[test]
+    fn undo_goes_back_step_by_step_and_not_while_a_mark_is_held() {
+        win::STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let g = Gfx::new().unwrap();
+        let ground = g.render(1920, 1080, || {}).unwrap();
+        let mut o = Overlay::new(g).unwrap();
+        let mut set = Settings::default();
+        o.stage(&ground, vec![], p(100., 100.), false).unwrap();
+        let undo = Said::Key {
+            code: VK_Z.0,
+            ctrl: true,
+            shift: false,
+            again: false,
+        };
+        let mut go = |o: &mut Overlay, all: &[Said]| {
+            all.iter().for_each(|s| {
+                o.hear(*s, &mut set);
+            });
+        };
+        go(&mut o, &[Said::Down(p(100., 100.)), Said::Move(p(1919., 1079.)), Said::Up(p(1919., 1079.))]);
+        assert_eq!(o.area, r(100., 100., 1820., 980.));
+        go(&mut o, &[Said::Down(p(300., 300.)), Said::Move(p(500., 300.)), Said::Up(p(500., 300.))]);
+        assert_eq!(o.marks.len(), 1);
+        go(&mut o, &[Said::Down(p(400., 300.)), Said::Move(p(400., 350.)), undo, Said::Move(p(400., 360.)), Said::Up(p(400., 360.))]);
+        assert_eq!((o.marks.len(), o.marks[0].by), (1, p(0., 60.)));
+        go(&mut o, &[undo]);
+        assert_eq!((o.marks.len(), o.marks[0].by), (1, P::default()));
+        go(&mut o, &[undo, undo]);
+        assert!(o.marks.is_empty());
     }
 }

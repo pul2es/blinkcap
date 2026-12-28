@@ -158,6 +158,7 @@ pub fn paint(dir: &Path) -> Done {
         update,
         owner: Owner::Free,
         registered: true,
+        video_key: true,
         autostart: true,
     };
     for (theme, tail) in [("Graphite", ""), ("Peach", "-light")] {

@@ -38,6 +38,7 @@ pub struct Display {
     output: Option<IDXGIOutput5>,
     /// Brightness of ordinary white while HDR is on, in scRGB.
     hdr: Option<f32>,
+    device: [u16; 32],
 }
 
 impl Display {
@@ -49,7 +50,20 @@ impl Display {
             monitor: HMONITOR::default(),
             output: None,
             hdr: None,
+            device: [0; 32],
         }
+    }
+
+    /// The brightness of white can be changed at any time, and nobody is told.
+    pub fn refresh(&mut self) {
+        if self.hdr.is_some() {
+            self.hdr = Some(white(&self.device).unwrap_or(1.));
+        }
+    }
+
+    pub fn is_like(&self, o: &Self) -> bool {
+        (self.place, self.scale, self.monitor, self.hdr.is_some())
+            == (o.place, o.scale, o.monitor, o.hdr.is_some())
     }
 }
 
@@ -94,6 +108,7 @@ pub fn displays(g: &Gfx) -> Vec<Display> {
                     monitor,
                     output: found.filter(|_| upright).map(|o| o.0.clone()),
                     hdr,
+                    device: i.szDevice,
                 })
             })
             .collect()

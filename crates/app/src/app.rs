@@ -1,9 +1,14 @@
 //! The whole app: one loop that hears, acts and paints.
 
 use std::{
+    os::windows::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,7 +26,6 @@ use windows::{
         Foundation::HWND,
         Graphics::{
             Dwm::DwmFlush,
-            Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
         },
         System::{
             Com::CoTaskMemFree,
@@ -32,11 +36,15 @@ use windows::{
                 HOT_KEY_MODIFIERS, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
                 VK_ESCAPE, VK_SNAPSHOT,
             },
-            Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
+            Shell::{
+                FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+                SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, SHParseDisplayName,
+                ShellExecuteW,
+            },
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, HSTRING, PCWSTR, Result, w},
 };
 
 use crate::{
@@ -60,9 +68,14 @@ enum News {
     Microphones(Vec<Microphone>),
     KeyTaken(std::io::Result<()>),
     KeyBack(std::io::Result<()>),
+    Folder { videos: bool, path: PathBuf },
     Update(update::State),
     Recovered(Vec<PathBuf>),
 }
+
+/// One at a time, and each does what is wanted by then.
+static KEY: Mutex<()> = Mutex::new(());
+static KEY_WANTED: AtomicBool = AtomicBool::new(false);
 
 const PICTURE: i32 = 1;
 const VIDEO: i32 = 2;
@@ -128,12 +141,17 @@ pub struct App {
     bell: Bell,
     news: Receiver<News>,
     registered: bool,
+    video_key: bool,
+    /// The first question was answered with yes.
+    greet: bool,
+    /// The film goes into the Recycle Bin when it is finished.
+    discarding: bool,
     autostart: bool,
     update: update::State,
     microphones: Vec<Microphone>,
     leaving: bool,
-    /// The graphics card went away: begin anew.
-    again: bool,
+    /// The graphics card went away: begin anew, with this.
+    again: Option<&'static str>,
 }
 
 pub fn run(guard: Guard, first: Option<Command>, quiet: bool, started: Started) -> Result<()> {
@@ -150,8 +168,10 @@ pub fn run(guard: Guard, first: Option<Command>, quiet: bool, started: Started) 
         let _ = DestroyWindow(main);
         OleUninitialize();
     }
-    if again && let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--quiet").spawn();
+    if let Some(arg) = again
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe).args(["--quiet", arg]).spawn();
     }
     Ok(())
 }
@@ -188,11 +208,14 @@ impl App {
             bell,
             news,
             registered: false,
+            video_key: false,
+            greet: false,
+            discarding: false,
             autostart: autostart::is_on(),
             update: update::State::Off,
             microphones: vec![],
             leaving: false,
-            again: false,
+            again: None,
             g,
             main,
             set,
@@ -204,16 +227,9 @@ impl App {
             guard.listen(self.main);
         }
         self.update = self.updater.state();
-        unsafe {
-            let _ = RegisterHotKey(
-                Some(self.main),
-                VIDEO,
-                MOD_SHIFT | MOD_NOREPEAT,
-                VK_SNAPSHOT.0.into(),
-            );
-        }
+        self.register_video();
         if self.set.print_screen == Some(true) {
-            self.take_key();
+            self.want_key(true);
         }
         update::started_well(&started);
         clean_passing();
@@ -277,7 +293,7 @@ impl App {
                 self.learn(n);
             }
             self.tick();
-            if self.leaving && self.recording.is_none() || self.again {
+            if self.leaving && self.recording.is_none() || self.again.is_some() {
                 return;
             }
             match self.paint() {
@@ -295,8 +311,8 @@ impl App {
 
     fn lost(&mut self, e: &Error) {
         crate::note(&format!("painting failed: {e}"));
-        if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
-            self.again = true;
+        if self.g.is_lost() {
+            self.again = Some("--again");
         } else {
             self.overlay.close();
             thread::sleep(Duration::from_millis(100));
@@ -331,7 +347,7 @@ impl App {
             self.start_recording();
         }
         if let (Some(b), Some(r)) = (&mut self.bar, &self.recording)
-            && !b.ending
+            && b.ending.is_none()
             && b.counting.is_none()
             && b.stale()
         {
@@ -417,6 +433,7 @@ impl App {
                 Owner::SnippingTool
             },
             registered: self.registered,
+            video_key: self.video_key,
             autostart: self.autostart,
         }
     }
@@ -437,6 +454,7 @@ impl App {
             }
             Said::TaskbarMade => return self.tray.add(),
             Said::Ending => {
+                self.stop_recording();
                 self.leaving = true;
                 return;
             }
@@ -445,6 +463,13 @@ impl App {
                 if self.overlay.is_stale() {
                     let _ = self.overlay.rebuild();
                     self.settle();
+                }
+                self.stack();
+                if let Some(b) = &mut self.bar {
+                    b.stay_seen();
+                }
+                if let Some(w) = &self.window {
+                    w.stay_seen();
                 }
                 self.lively = win::lively();
                 return;
@@ -514,6 +539,10 @@ impl App {
         if let Err(e) = self.overlay.open(video, &self.set) {
             self.overlay.close();
             crate::note(&format!("the screen could not be taken: {e}"));
+            if self.g.is_lost() {
+                self.again = Some(if video { "--record" } else { "--capture" });
+                return;
+            }
             return self.say("Windows did not let Blinkcap see the screen.", true);
         }
         if std::env::var_os("BLINKCAP_TRACE").is_some() {
@@ -525,7 +554,16 @@ impl App {
         match want {
             Want::Nothing => {}
             Want::Keep => self.keep(),
-            Want::Copy(i) => self.outputs.ask(Job::Copy(i)),
+            Want::Copy(picture) => self.outputs.ask(Job::Copy {
+                picture,
+                passing: true,
+            }),
+            Want::Failed => {
+                if self.g.is_lost() {
+                    self.again = Some("--again");
+                }
+                self.say("Windows could not make this picture. Try a smaller area.", true);
+            }
             Want::Settings => self.settings(Page::Tab(0)),
             Want::Done { picture, area } => self.picture(picture, area),
             Want::Record {
@@ -543,7 +581,10 @@ impl App {
         let passing = !self.set.save_pictures;
         let seen = self.set.thumbnail != Thumbnail::Off;
         if passing && !seen {
-            self.outputs.ask(Job::Copy(picture));
+            self.outputs.ask(Job::Copy {
+                picture,
+                passing: false,
+            });
             return self.overlay.close();
         }
         self.outputs.ask(Job::Save {
@@ -576,7 +617,8 @@ impl App {
         }
         let here = self.thumbs.iter().filter(|t| !t.is_leaving()).count();
         if here > 4
-            && let Some(old) = self.thumbs.iter_mut().find(|t| !t.is_leaving())
+            // The only copy in a file stays.
+            && let Some(old) = self.thumbs.iter_mut().find(|t| !t.is_leaving() && !t.passing)
         {
             old.leave();
         }
@@ -616,6 +658,7 @@ impl App {
     fn told(&mut self, t: Told) {
         match t {
             Told::CopyFailed(why) => {
+                self.overlay.not_copied();
                 self.say(&format!("Couldn't copy the screenshot: {why}"), true);
             }
             Told::Saved { number, file } => {
@@ -648,6 +691,10 @@ impl App {
                 None
             }
             Said::Up(at) => t.up(at),
+            Said::Lost => {
+                t.let_go();
+                None
+            }
             _ => None,
         };
         let file = t.file.clone();
@@ -658,12 +705,21 @@ impl App {
             }
             (Some(thumb::Asked::Copy), _) => {
                 if let Some(picture) = t.picture.clone() {
-                    self.outputs.ask(Job::Copy(picture));
+                    self.outputs.ask(Job::Copy {
+                        picture,
+                        passing: false,
+                    });
                     self.say("Copied", false);
                 }
             }
-            (Some(thumb::Asked::Folder), Some(f)) => show_in_folder(&f),
-            (Some(thumb::Asked::Open), Some(f)) => self.launch(&f),
+            (Some(thumb::Asked::Folder), Some(f)) => {
+                t.given = true;
+                show_in_folder(&f);
+            }
+            (Some(thumb::Asked::Open), Some(f)) => {
+                t.given = true;
+                self.launch(&f);
+            }
             (Some(thumb::Asked::Drag(from)), Some(f)) => {
                 let home = t.panel.place;
                 // Painted without the buttons first.
@@ -786,7 +842,7 @@ impl App {
             r.stop();
         }
         if let Some(b) = &mut self.bar {
-            b.ending = true;
+            b.ending.get_or_insert("Saving");
             b.panel.dirty = true;
         }
     }
@@ -807,12 +863,16 @@ impl App {
                 None
             }
             Said::Up(at) => b.up(at),
+            Said::Lost => {
+                b.let_go();
+                None
+            }
             _ => None,
         };
         let (Some(pressed), Some(r)) = (pressed, &self.recording) else {
             return;
         };
-        if b.ending {
+        if b.ending.is_some() {
             return;
         }
         match pressed {
@@ -829,8 +889,11 @@ impl App {
                 self.keep();
             }
             Pressed::Discard => {
-                b.ending = true;
-                r.discard();
+                // Finished first, so that it can be taken out of the Recycle Bin and played.
+                b.ending = Some("Wait");
+                b.panel.dirty = true;
+                self.discarding = true;
+                r.stop();
             }
             Pressed::Stop => self.stop_recording(),
         }
@@ -850,6 +913,13 @@ impl App {
                 // A lot can have happened since it was asked for.
                 if self.set.print_screen == Some(true) {
                     self.registered = done.is_ok() && self.register();
+                    if std::mem::take(&mut self.greet) && done.is_ok() {
+                        if self.registered {
+                            self.say("Ready. Press Print Screen.", false);
+                        } else {
+                            self.say("Another program holds Print Screen. Close it, then try again in Settings.", true);
+                        }
+                    }
                 }
                 if let Err(e) = done {
                     self.say(&format!("Windows did not hand over Print Screen: {e}"), true);
@@ -860,6 +930,15 @@ impl App {
                 if let Err(e) = done {
                     self.say(&format!("Couldn't give Print Screen back: {e}"), true);
                 }
+                self.refresh();
+            }
+            News::Folder { videos, path } => {
+                if videos {
+                    self.set.videos = Some(path);
+                } else {
+                    self.set.pictures = Some(path);
+                }
+                self.keep();
                 self.refresh();
             }
             News::Update(s) => {
@@ -900,6 +979,14 @@ impl App {
                 note,
             } => {
                 let near = self.end_recording();
+                if std::mem::take(&mut self.discarding) {
+                    return if recycle(&file) {
+                        self.say("The recording is in the Recycle Bin.", false);
+                    } else {
+                        self.say(&format!("Couldn't move the recording to the Recycle Bin. It is still {}", file.display()), true);
+                    };
+                }
+                let quiet = note.is_none();
                 if let Some(note) = note {
                     self.say(&note, true);
                 }
@@ -920,19 +1007,23 @@ impl App {
                             t.landed();
                         }
                     }
-                    None => self.say("The recording is saved.", false),
+                    None if quiet => self.say("The recording is saved.", false),
+                    None => {}
                 }
             }
+            // The app never asks for this: it stops and uses the Recycle Bin.
             Event::Discarded => {
                 self.end_recording();
-                self.say("The recording is in the Recycle Bin.", false);
             }
             Event::Failed { why, saved } => {
                 self.end_recording();
-                let more = if saved.is_some() {
-                    " What was recorded until then is saved."
-                } else {
-                    ""
+                self.discarding = false;
+                let more = match saved {
+                    Some(f) if f.starts_with(paths::work_dir()) => {
+                        " What was recorded is kept and saved at the next start."
+                    }
+                    Some(_) => " What was recorded until then is saved.",
+                    None => "",
                 };
                 self.say(&format!("Recording stopped: {why}.{more}"), true);
             }
@@ -961,21 +1052,38 @@ impl App {
     }
 
     /// Windows tells every program of the change, and one that hangs holds that up.
-    fn take_key(&mut self) {
+    fn want_key(&mut self, on: bool) {
+        KEY_WANTED.store(on, Ordering::SeqCst);
         let bell = self.bell.clone();
-        thread::spawn(move || bell.tell(News::KeyTaken(print_screen::take())));
+        thread::spawn(move || {
+            let _turn = KEY.lock().unwrap_or_else(PoisonError::into_inner);
+            bell.tell(if KEY_WANTED.load(Ordering::SeqCst) {
+                News::KeyTaken(print_screen::take())
+            } else {
+                News::KeyBack(print_screen::give_back())
+            });
+        });
+    }
+
+    fn register_video(&mut self) {
+        self.video_key = unsafe {
+            RegisterHotKey(
+                Some(self.main),
+                VIDEO,
+                MOD_SHIFT | MOD_NOREPEAT,
+                VK_SNAPSHOT.0.into(),
+            )
+            .is_ok()
+        };
     }
 
     fn use_key(&mut self, on: bool) {
         self.set.print_screen = Some(on);
-        if on {
-            self.take_key();
-        } else {
+        if !on {
             let _ = unsafe { UnregisterHotKey(Some(self.main), PICTURE) };
             self.registered = false;
-            let bell = self.bell.clone();
-            thread::spawn(move || bell.tell(News::KeyBack(print_screen::give_back())));
         }
+        self.want_key(on);
         self.keep();
     }
 
@@ -1029,18 +1137,30 @@ impl App {
             }
             A::PrintScreen(on) => {
                 let welcome = self.window.as_ref().is_some_and(|w| w.page == Page::Welcome);
+                self.greet = welcome && on;
                 self.use_key(on);
                 if welcome && on {
                     // Said in the question itself.
                     self.start_with_windows(true);
                     self.window = None;
-                    self.say("Ready. Press Print Screen.", false);
                 } else if welcome {
                     self.window = None;
                     self.settings(Page::Tab(0));
                 }
             }
             A::Autostart(on) => self.start_with_windows(on),
+            A::Folder { videos } => {
+                let Some(owner) = self.window.as_ref().map(SettingsWindow::handle) else {
+                    return;
+                };
+                let now = if videos { self.videos() } else { self.pictures() };
+                let bell = self.bell.clone();
+                thread::spawn(move || {
+                    if let Some(path) = settings_window::ask_folder(owner, now) {
+                        bell.tell(News::Folder { videos, path });
+                    }
+                });
+            }
             A::CheckNow => self.updater.check_now(),
             A::Restart => self.apply_update(),
             A::Microphones(q) => {
@@ -1074,9 +1194,7 @@ impl App {
         // Still here, so nothing was changed.
         self.tray.add();
         self.registered = self.set.print_screen == Some(true) && self.register();
-        unsafe {
-            let _ = RegisterHotKey(Some(main), VIDEO, MOD_SHIFT | MOD_NOREPEAT, VK_SNAPSHOT.0.into());
-        }
+        self.register_video();
         if let Some(g) = &mut self.guard {
             g.listen(main);
         }
@@ -1098,6 +1216,7 @@ impl App {
             return;
         }
         let key = self.registered;
+        let shift = if self.video_key { "Shift PrtSc" } else { "" };
         let one = |icon, label: &str, key, number| Item {
             icon: Some(icon),
             label: label.to_owned(),
@@ -1105,11 +1224,11 @@ impl App {
             number,
         };
         let items = if self.bar.is_some() {
-            vec![one("stop-fill", "Stop recording", "Shift PrtSc", 5)]
+            vec![one("stop-fill", "Stop recording", shift, 5)]
         } else {
             vec![
                 one("camera", "Screenshot", if key { "PrtSc" } else { "" }, 0),
-                one("video-camera", "Record video", "Shift PrtSc", 1),
+                one("video-camera", "Record video", shift, 1),
                 one("folder-open", "Open folder", "", 2),
                 one("gear-six", "Settings", "", 3),
                 one("power", "Quit", "", 4),
@@ -1136,15 +1255,11 @@ impl App {
                 self.launch(&dir);
             }
             3 => self.settings(Page::Tab(0)),
-            4 => {
-                // Without the app nobody would answer the key.
-                if self.registered {
-                    let _ = unsafe { UnregisterHotKey(Some(self.main), PICTURE) };
-                    let _ = print_screen::give_back();
-                }
-                self.quit();
+            4 => self.quit(),
+            _ => {
+                self.stop_counting();
+                self.stop_recording();
             }
-            _ => self.print_screen(false),
         }
     }
 
@@ -1160,10 +1275,20 @@ impl App {
         self.overlay.close();
         self.window = None;
         self.outputs.finish();
+        if self.set.print_screen == Some(true) && self.again.is_none() {
+            // Without the app nobody would answer the key. The next start takes it again.
+            let _turn = KEY.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = unsafe { UnregisterHotKey(Some(self.main), PICTURE) };
+            let _ = print_screen::give_back();
+        }
         while let Ok(t) = self.outputs.told.try_recv() {
             self.told(t);
         }
-        clean_passing();
+        for t in &self.thumbs {
+            forget_file(t);
+        }
+        // Only if nothing is left that another program may be reading.
+        let _ = std::fs::remove_dir(passing_dir());
     }
 }
 
@@ -1183,6 +1308,20 @@ fn forget_file(t: &Thumb) {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+/// False if it is still there.
+fn recycle(file: &Path) -> bool {
+    let mut from: Vec<u16> = file.as_os_str().encode_wide().collect();
+    // A list, which ends with two zeros.
+    from.extend([0, 0]);
+    let mut what = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut what) == 0 && !what.fAnyOperationsAborted.as_bool() }
 }
 
 fn show_in_folder(file: &Path) {

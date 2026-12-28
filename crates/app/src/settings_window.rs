@@ -13,7 +13,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{Direct2D::ID2D1Bitmap1, Dwm::DWMWA_WINDOW_CORNER_PREFERENCE},
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree,
+        },
         UI::{
             Input::KeyboardAndMouse::*,
             Shell::{
@@ -51,6 +54,9 @@ pub enum Asked {
     PrintScreen(bool),
     Autostart(bool),
     CheckNow,
+    Folder {
+        videos: bool,
+    },
     Restart,
     /// A list of microphones is wanted under this place on the desktop.
     Microphones(R),
@@ -61,6 +67,8 @@ pub struct About {
     pub update: update::State,
     pub owner: Owner,
     pub registered: bool,
+    /// Whether Shift and Print Screen are ours.
+    pub video_key: bool,
     pub autostart: bool,
 }
 
@@ -281,14 +289,8 @@ impl SettingsWindow {
                 set.thumbnail = [Thumbnail::Off, Thumbnail::Seconds, Thumbnail::UntilClosed][i as usize];
             }
             ("after", i) => set.after = [After::Tools, After::Finish][i as usize],
-            ("pictures", _) => {
-                let now = set.pictures.clone().unwrap_or_else(paths::default_pictures);
-                set.pictures = Some(self.folder(now)?);
-            }
-            ("videos", _) => {
-                let now = set.videos.clone().unwrap_or_else(paths::default_videos);
-                set.videos = Some(self.folder(now)?);
-            }
+            ("pictures", _) => return Some(Asked::Folder { videos: false }),
+            ("videos", _) => return Some(Asked::Folder { videos: true }),
             ("save", _) => set.save_pictures = !set.save_pictures,
             ("format", i) => set.format = [Format::Png, Format::Jpeg][i as usize],
             ("pointer", _) => set.picture_pointer = !set.picture_pointer,
@@ -302,21 +304,20 @@ impl SettingsWindow {
         Some(Asked::Changed)
     }
 
-    fn folder(&self, now: PathBuf) -> Option<PathBuf> {
-        unsafe {
-            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-            let near = now.ancestors().find(|a| a.is_dir());
-            if let Some(near) = near
-                && let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(near.as_os_str()), None)
-            {
-                let _ = d.SetFolder(&i);
+    pub fn handle(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
+    /// Back onto a screen that is there.
+    pub fn stay_seen(&self) {
+        let (w, h) = (SIZE.0 * self.scale, SIZE.1 * self.scale);
+        let c = self.corner();
+        let q = r(c.x, c.y, w, h);
+        let to = q.within(free_place(q.middle()));
+        if to != q {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, to.x as i32, to.y as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            d.Show(Some(self.hwnd)).ok()?;
-            let name = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = name.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(name.0.cast()));
-            path
         }
     }
 
@@ -472,7 +473,7 @@ impl SettingsWindow {
         match on {
             0 => {
                 let key = match (set.print_screen, about.owner, about.registered) {
-                    (Some(true), Owner::SnippingTool, _) => "Windows still gives the key to Snipping Tool. Turn this off and on again.",
+                    (Some(true), Owner::SnippingTool, _) => "Windows still gives the key to Snipping Tool. Turn this off and on.",
                     (Some(true), _, false) => "Another program holds this key.",
                     (Some(true), ..) => "Turn this off and Snipping Tool gets the key back.",
                     _ => "Snipping Tool has the key now.",
@@ -485,7 +486,15 @@ impl SettingsWindow {
                     "Waits quietly beside the clock."
                 });
                 ui.toggle(("auto", 0), about.autostart, p(right - 40., y + 5.));
-                let y = row.next(ui, "Record right away", "Goes straight to video. Press again to stop.");
+                let y = row.next(
+                    ui,
+                    "Record right away",
+                    if about.video_key {
+                        "Goes straight to video. Press again to stop."
+                    } else {
+                        "Another program holds these keys."
+                    },
+                );
                 let w = ui.wide("Shift  PrtSc", 13., 500);
                 ui.fill(r(right - w - 20., y + 3., w + 20., 28.), 7., t.ink.a(0.07));
                 ui.text("Shift  PrtSc", r(right - w - 10., y + 3., 0., 28.), 13., 500, t.ink.over(0.78, t.page));
@@ -576,6 +585,25 @@ impl SettingsWindow {
     }
 }
 
+/// Asks for a folder. It has a loop of its own, so it needs a thread of its own.
+pub fn ask_folder(owner: isize, now: PathBuf) -> Option<PathBuf> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        if let Some(near) = now.ancestors().find(|a| a.is_dir())
+            && let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(near.as_os_str()), None)
+        {
+            let _ = d.SetFolder(&i);
+        }
+        d.Show(Some(win::window(owner))).ok()?;
+        let name = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(name.0.cast()));
+        path
+    }
+}
+
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -593,9 +621,12 @@ impl Rows {
         self.y += 64.;
         if more.is_empty() {
             ui.text(name, r(42., y + 15., 0., 34.), 14., 500, ui.t.ink);
+        } else if ui.wide(more, 12.5, 400) > 440. {
+            ui.text(name, r(42., y + 4., 0., 20.), 14., 500, ui.t.ink);
+            ui.lines(&cut(more, 140), p(42., y + 25.), 420., 12.5, 400, ui.t.page_small);
         } else {
             ui.text(name, r(42., y + 12., 0., 20.), 14., 500, ui.t.ink);
-            ui.text(&cut(more, 72), r(42., y + 33., 0., 18.), 12.5, 400, ui.t.page_small);
+            ui.text(more, r(42., y + 33., 0., 18.), 12.5, 400, ui.t.page_small);
         }
         y + 15.
     }
