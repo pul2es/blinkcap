@@ -385,10 +385,11 @@ impl App {
             b.step(&self.set, &t, lively)?;
             moving |= b.moving();
         }
-        let about = self.about();
-        if let Some(s) = &mut self.window
-            && (s.moving() || all_new)
-        {
+        if self.window.as_ref().is_some_and(|s| s.moving() || all_new) {
+            let about = self.about();
+            let Some(s) = &mut self.window else {
+                return Ok(moving);
+            };
             s.paint(&self.set, &about, &t, lively)?;
             moving |= s.moving();
         }

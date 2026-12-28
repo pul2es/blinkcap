@@ -576,6 +576,12 @@ impl SettingsWindow {
     }
 }
 
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
 struct Rows {
     y: f32,
 }

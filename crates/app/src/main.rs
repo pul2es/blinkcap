@@ -1,5 +1,6 @@
 //! Blinkcap: screenshots and screen recording for Windows.
 #![windows_subsystem = "windows"]
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod app;
 mod freeze;
@@ -61,6 +62,12 @@ fn main() {
         }
         return;
     }
+    // The same as in the installer, so that a pinned icon and the window are one.
+    let _ = unsafe {
+        windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!(
+            "Blinkcap"
+        ))
+    };
     let started = update::how_started(args.clone());
     let has = |name: &str| args.iter().any(|a| a == name);
     let first = if has("--capture") {
