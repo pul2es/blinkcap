@@ -2,7 +2,7 @@
 <h1 align="center">Blinkcap</h1>
 <p align="center">Screenshots and screen recording for Windows 11. Press Print Screen and the screen stands still.</p>
 
-Work in progress: there is no release yet.
+**[Download the installer](https://github.com/pul2es/blinkcap/releases/latest/download/Blinkcap-Setup.exe)** for Windows 11, 64-bit. It needs no administrator rights. It is not signed with a Windows certificate, so Windows may warn before it opens. [What was tried and what was not](docs/acceptance.md).
 
 ## Screenshots
 - Drag for an area, click for a window, Enter for the whole screen. It is in the clipboard at once.
