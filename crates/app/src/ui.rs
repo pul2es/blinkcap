@@ -11,7 +11,6 @@ use crate::{
     gfx::Gfx,
     theme::{RED, Rgba, Theme, WHITE},
 };
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 pub type Id = (&'static str, u16);
 
@@ -148,8 +147,6 @@ pub struct Ui<'a> {
     pub now: Instant,
     /// False when Windows was told to show no animations.
     pub lively: bool,
-    /// What lies under this, made soft, and where that is.
-    pub glass: Option<(ID2D1Bitmap1, R)>,
     /// Only here is anything clicked: the rest is rolled out of sight.
     pub window: Option<R>,
 }
@@ -162,8 +159,6 @@ pub enum Kind {
     Off,
     Main,
     Red,
-    /// On a darkened picture.
-    Light,
     Dead,
 }
 
@@ -214,7 +209,6 @@ impl<'a> Ui<'a> {
             s,
             now: Instant::now(),
             lively,
-            glass: None,
             window: None,
         }
     }
@@ -255,6 +249,14 @@ impl<'a> Ui<'a> {
         value
     }
 
+    /// Where the motion `id` is now.
+    pub fn at(&self, id: Id, ms: f32, ease: fn(f32) -> f32) -> f32 {
+        self.s.moves.get(&id).map_or(0., |m| {
+            let t = (self.now - m.since).as_secs_f32() * 1000. / ms;
+            if t >= 1. || !self.lively { m.to } else { m.from + (m.to - m.from) * ease(t) }
+        })
+    }
+
     // ---- drawing ----
 
     pub fn fill(&self, q: R, radius: f32, c: Rgba) {
@@ -284,20 +286,11 @@ impl<'a> Ui<'a> {
 
     pub fn floating(&self, q: R, radius: f32) {
         self.shadow(q, radius);
+        self.fill(q, radius, self.t.float);
+        // A dark hair outside, a light one inside.
         let dark = self.t.is_dark();
-        if let Some((b, all)) = &self.glass {
-            let k = all.w / unsafe { b.GetSize() }.width;
-            self.g.cut_image(b, k, p(all.x, all.y), q, radius, self.s.alpha, false);
-            if dark {
-                self.fill(q, radius, Rgba(0., 0., 0., 0.38));
-            }
-            self.fill(q, radius, self.t.float.a(if dark { 0.56 } else { 0.74 }));
-        } else {
-            self.fill(q, radius, self.t.float);
-        }
-        // A dark hair outside, a light one inside: the edge of glass.
         self.frame(q.grow(0.75), radius + 0.75, 0.75, Rgba(0., 0., 0., if dark { 0.5 } else { 0.16 }));
-        self.frame(q, radius, 0.75, WHITE.a(if dark { 0.2 } else { 0.8 }));
+        self.frame(q, radius, 0.75, WHITE.a(if dark { 0.13 } else { 0.8 }));
     }
 
     pub fn wide(&self, s: &str, size: f32, weight: i32) -> f32 {
@@ -382,7 +375,7 @@ impl<'a> Ui<'a> {
         } else {
             8. + self.wide(b.key, 12., 500)
         };
-        let sides = if matches!(b.kind, Kind::Main | Kind::Red) { 34. } else { 26. };
+        let sides = if b.kind == Kind::Red { 34. } else { 26. };
         let icon = if b.icon.is_some() { 26. } else { 0. };
         (sides + icon + self.wide(b.label, 14., 600) + key).ceil()
     }
@@ -398,18 +391,19 @@ impl<'a> Ui<'a> {
         let (mut ink, ground) = match b.kind {
             Kind::Plain | Kind::Dead => (t.ink.over(0.78, t.float), None),
             Kind::Off => (t.ink.over(0.5, t.float), None),
-            Kind::On => (t.ink, None),
-            Kind::Light => (WHITE, None),
-            Kind::Main => (t.on_accent, Some((t.accent, t.on_accent))),
+            Kind::On => (t.page, None),
+            Kind::Main => (if hot || down { t.page } else { t.ink }, None),
             Kind::Red => (WHITE, Some((RED, WHITE))),
         };
         if let Some((under, over)) = ground {
             let k = if down { 0.2 } else if hot { 0.11 } else { 0. };
             self.fill(q, BUTTON / 2., over.over(k, under));
+        } else if b.kind == Kind::Main {
+            let k = self.glide((b.id.0, b.id.1 | 0x2000), if hot || down { 1. } else { 0.16 }, 120., square);
+            self.fill(q, BUTTON / 2., t.ink.a(k));
         } else if b.kind != Kind::On && (hot || down) {
-            let over = if b.kind == Kind::Light { WHITE } else { t.ink };
-            let (h, d) = if b.kind == Kind::Light { (0.2, 0.32) } else { (0.09, 0.16) };
-            self.fill(q, BUTTON / 2., over.a(if down { d } else { h }));
+            let over = t.ink;
+            self.fill(q, BUTTON / 2., over.a(if down { 0.2 } else { 0.12 }));
             if b.kind != Kind::Off {
                 ink = over;
             }
@@ -440,21 +434,11 @@ impl<'a> Ui<'a> {
         q.w
     }
 
-    fn slide_shadow(&mut self, name: &'static str, to: R) {
-        let x = self.glide((name, 0x2000), to.x, 180., quint);
-        let w = self.glide((name, 0x2001), to.w, 180., quint);
-        self.fill(r(x, to.y + 1., w, to.h), 7., Rgba(0., 0., 0., 0.13));
-    }
-
     /// One ground that slides to the picked button.
     pub fn slide(&mut self, name: &'static str, to: R, radius: f32, c: Rgba) {
         let x = self.glide((name, 0x2000), to.x, 180., quint);
         let w = self.glide((name, 0x2001), to.w, 180., quint);
         self.fill(r(x, to.y, w, to.h), radius, c);
-    }
-
-    pub fn line(&self, x: f32, y: f32) {
-        self.fill(r(x, y, 1., 20.), 0., self.t.ink.a(0.14));
     }
 
     pub fn toggle(&mut self, id: Id, on: bool, at: P) {
@@ -472,47 +456,20 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Right-aligned row of choices that ends at `right`.
-    pub fn choice(&mut self, name: &'static str, all: &[&str], picked: usize, right: f32, y: f32) {
+    /// A value in plain words that ends at `right`; `y` is the middle. Returns its place.
+    pub fn value(&mut self, id: Id, label: &str, arrow: bool, right: f32, y: f32) -> R {
         let t = *self.t;
-        let w: Vec<f32> = all.iter().map(|s| self.wide(s, 14., 500).ceil() + 26.).collect();
-        let whole = w.iter().sum::<f32>() + 6.;
-        let left = right - whole;
-        self.fill(r(left, y, whole, 34.), 9., t.ink.a(0.08));
-        let mut x = left + 3.;
-        let mut places = vec![];
-        for w in &w {
-            places.push(r(x, y + 3., *w, 28.));
-            x += w;
-        }
-        let ground = if t.is_dark() { t.ink.over(0.22, t.page) } else { t.page };
-        if !t.is_dark() {
-            self.slide_shadow(name, places[picked]);
-        }
-        self.slide(name, places[picked], 7., ground);
-        for (i, q) in places.into_iter().enumerate() {
-            let id = (name, i as u16);
-            self.hit(id, q, Hand::Finger, "");
-            let strong = i == picked || self.is_hot(id);
-            let c = if strong { t.ink } else { t.ink.over(0.76, t.page) };
-            self.middle_text(all[i], q, 14., 500, c);
-            if self.s.focus == Some(id) {
-                self.frame(q, 6., 2., t.accent);
-            }
-        }
-    }
-
-    /// A quiet button with words, right-aligned at `right`. Returns its place.
-    pub fn pick(&mut self, id: Id, label: &str, arrow: bool, right: f32, y: f32) -> R {
-        let t = *self.t;
-        let w = (self.wide(label, 14., 500) + if arrow { 48. } else { 28. }).ceil();
-        let q = r(right - w, y, w, 34.);
+        let w = (self.wide(label, 14., 400) + if arrow { 32. } else { 16. }).ceil();
+        let q = r(right + 8. - w, y - 15., w, 30.);
         self.hit(id, q, Hand::Finger, "");
-        let k = if self.is_down(id) { 0.18 } else if self.is_hot(id) { 0.13 } else { 0.08 };
-        self.fill(q, 8., t.ink.a(k));
-        self.text(label, r(q.x + 14., q.y, 0., q.h), 14., 500, t.ink);
+        let (hot, down) = (self.is_hot(id), self.is_down(id));
+        if hot || down {
+            self.fill(q, 8., t.ink.a(if down { 0.14 } else { 0.08 }));
+        }
+        let c = if hot { t.ink } else { t.small };
+        self.text(label, r(q.x + 8., q.y, 0., q.h), 14., 400, c);
         if arrow {
-            self.glyph("caret-down", r(q.right() - 26., q.y + 11., 13., 13.), t.ink.a(0.6));
+            self.glyph("caret-up-down-bold", r(q.right() - 21., q.y + 8.5, 13., 13.), c);
         }
         self.ring(id, q, 8., t.page);
         q

@@ -31,14 +31,13 @@ impl Toast {
         let scale = scale_at(at);
         let free = free_place(at);
         let (w, h) = g
-            .layout(text, 14., 500, Some(420.))
+            .layout(text, 14., 400, Some(420.))
             .map_or((200., 20.), |l| Gfx::measure(&l));
         let size = (w.ceil() + if bad { 54. } else { 36. }, h.ceil() + 24.);
         let x = free.middle().x - size.0 * scale / 2.;
         let y = free.bottom() - (size.1 + 40.) * scale;
         let read = Duration::from_millis(2200 + 45 * text.chars().count() as u64);
-        let mut panel = Panel::new(g, Touch::None, p(x, y), size, scale)?;
-        panel.be_glass();
+        let panel = Panel::new(g, Touch::None, p(x, y), size, scale)?;
         Ok(Self {
             panel,
             text: text.to_owned(),
@@ -61,7 +60,7 @@ impl Toast {
         let out = (Instant::now().saturating_duration_since(self.until)).as_secs_f32()
             / OUT.as_secs_f32();
         let (text, bad) = (&self.text, self.bad);
-        self.panel.paint(t, lively, |ui, q| {
+        self.panel.paint(&t.black(), lively, |ui, q| {
             let a = ui.glide_from(("in", 0), 0., 1., 200., quint);
             ui.s.alpha = a * (1. - square(out.min(1.)));
             let q = q.shift(p(0., 8. * (1. - a)));
@@ -71,7 +70,7 @@ impl Toast {
                 ui.fill(crate::geometry::r(x, q.y + 18., 8., 8.), 4., RED);
                 x += 18.;
             }
-            ui.lines(text, p(x, q.y + 12.), 420., 14., 500, ui.t.ink);
+            ui.lines(text, p(x, q.y + 12.), 420., 14., 400, ui.t.ink);
         })
     }
 }

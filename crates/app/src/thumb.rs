@@ -31,7 +31,7 @@ use crate::{
     gfx::{Gfx, Image},
     panel::{Panel, Touch, free_place},
     theme::{Rgba, Theme, WHITE},
-    ui::{Button, Hand, Id, Kind, quint, square},
+    ui::{BUTTON, Button, Hand, quint, square},
     win,
 };
 
@@ -78,7 +78,7 @@ pub enum Asked {
 fn size_of(w: f32, h: f32) -> (f32, f32) {
     let k = (224. / w).min(150. / h).min(1.);
     (
-        (w * k).max(96.).round() + 2. * PAD,
+        (w * k).max(116.).round() + 2. * PAD,
         (h * k).max(60.).round() + 2. * PAD,
     )
 }
@@ -277,34 +277,39 @@ impl Thumb {
         });
         let (over, video) = (self.over && self.press.is_none(), self.length.is_some());
         let (bitmap, length, ready) = (&self.bitmap, &self.length, self.file.is_some());
-        self.panel.paint(t, lively, |ui, q| {
+        self.panel.paint(&t.black(), lively, |ui, q| {
             let q = q.shift(p(30. * gone, 0.));
             ui.s.alpha = 1. - gone;
             ui.shadow(q, 13.);
+            ui.fill(q.grow(3.), 16., ui.t.float);
+            ui.frame(q.grow(3.), 16., 0.75, WHITE.a(0.13));
             let picture = q;
             // Small ones have a ground of their own.
             ui.fill(picture, 13., ui.t.float);
             ui.g.round_image(bitmap, picture, 13., ui.s.alpha);
-            ui.frame(q.grow(0.75), 13.75, 0.75, Rgba(0., 0., 0., 0.45));
-            ui.frame(q, 13., 1., WHITE.a(0.3));
             let k = ui.glide(("dark", 0), if over { 1. } else { 0. }, 130., quint);
             if k > 0. {
                 let was = ui.s.alpha;
                 ui.s.alpha = was * k;
-                ui.fill(picture, 13., Rgba::hex(0x0a0b0e).a(0.42));
-                let b = |id: Id, icon| Button::icon(id, icon, "").kind(Kind::Light);
-                ui.button(&b(("close", 0), "x"), p(q.right() - 41., q.y + 7.));
+                let mut all = vec![];
+                if ready && !video {
+                    all.push(Button::icon(("copy", 0), "copy-bold", ""));
+                }
                 if ready {
-                    ui.button(&b(("folder", 0), "folder-open"), p(q.right() - 41., q.bottom() - 41.));
-                    if !video {
-                        ui.button(&b(("copy", 0), "copy"), p(q.right() - 75., q.bottom() - 41.));
-                    }
+                    all.push(Button::icon(("folder", 0), "folder-simple-fill", ""));
+                }
+                all.push(Button::icon(("close", 0), "x-bold", ""));
+                let wide = all.len() as f32 * BUTTON + 4.;
+                let bar = r(q.right() - 6. - wide, q.bottom() - 6. - BUTTON - 4. + 6. * (1. - k), wide, BUTTON + 4.);
+                ui.fill(bar, bar.h / 2., ui.t.float);
+                for (i, b) in all.iter().enumerate() {
+                    ui.button(b, p(bar.x + 2. + i as f32 * BUTTON, bar.y + 2.));
                 }
                 ui.s.alpha = was;
             }
             if let Some(s) = length {
                 let w = ui.wide(s, 12., 500) + 14.;
-                let c = r(q.x + 10., q.bottom() - 30., w, 20.);
+                let c = r(q.x + 10., q.y + 10., w, 20.);
                 ui.fill(c, 10., Rgba(0., 0., 0., 0.7));
                 ui.middle_text(s, c, 12., 500, WHITE);
             }
@@ -393,7 +398,7 @@ mod tests {
     #[test]
     fn long_and_flat_pictures_keep_a_place_to_hold() {
         assert_eq!(size_of(3000., 20.), (232., 68.));
-        assert_eq!(size_of(10., 10.), (104., 68.));
+        assert_eq!(size_of(10., 10.), (124., 68.));
         assert_eq!(size_of(1920., 1080.).0, 232.);
     }
 }

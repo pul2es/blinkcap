@@ -86,6 +86,15 @@ const ROWS: [Row; 12] = [
     ("Lagoon", [0xfbfefe, 0x0a3838, 0xc3eae7, 0x0a3838, 0x08706f, 0xffffff]),
 ];
 
+fn tone(hue: f32, strong: f32, light: f32) -> Rgba {
+    let a = strong * light.min(1. - light);
+    let f = |n: f32| {
+        let k = (n + hue / 30.).rem_euclid(12.);
+        light - a * (k - 3.).min(9. - k).clamp(-1., 1.)
+    };
+    Rgba(f(0.), f(8.), f(4.), 1.)
+}
+
 /// `ink` at the strength `t` on `ground`, stronger if it could not be read.
 fn readable(ink: Rgba, ground: Rgba, mut t: f32) -> Rgba {
     while t < 1. && ink.over(t, ground).contrast(ground) < 4.5 {
@@ -140,6 +149,25 @@ impl Theme {
             shadow: 0.3,
             ..*self
         }
+    }
+
+    /// The evening sky at the top of the settings: two tones from above to below, and two lights.
+    /// The sky has the hue of the accent, the lights are always warm.
+    pub fn sky(&self) -> [Rgba; 4] {
+        let Rgba(a, b, c, _) = self.accent;
+        let (most, least) = (a.max(b).max(c), a.min(b).min(c));
+        let d = (most - least).max(0.001);
+        let hue = 60.
+            * if most == a {
+                ((b - c) / d).rem_euclid(6.)
+            } else if most == b {
+                (c - a) / d + 2.
+            } else {
+                (a - b) / d + 4.
+            };
+        // Orange and yellow would be a brown sky; wine and plum are what comes before them.
+        let hue = if (10. ..80.).contains(&hue) { hue - 60. } else { hue };
+        [tone(hue + 4., 0.54, 0.36), tone(hue + 14., 0.42, 0.34), Rgba::hex(0xf3a06b), Rgba::hex(0xc4567a)]
     }
 
     /// All tones on the way to another theme.

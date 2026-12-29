@@ -12,7 +12,6 @@ use crate::{
     menu::{Item, Menu},
     output,
     overlay::Overlay,
-    panel::Panel,
     record_bar::RecordBar,
     settings_window::{About, Page, SettingsWindow},
     theme::{self, Rgba},
@@ -91,15 +90,6 @@ impl Stage<'_> {
     }
 }
 
-/// As if the panel lay over the bright and the dark window of the desktop.
-fn glass(g: &Gfx, desktop: &Image, panel: &mut Panel) -> Done {
-    let q = panel.under();
-    let b = g.bitmap(desktop)?;
-    let i = g.render(q.w as u32, q.h as u32, || g.image(&b, r(-820., -250., 1920., 1080.), None, 1., true))?;
-    panel.lie_on(&i);
-    Ok(())
-}
-
 pub fn paint(dir: &Path) -> Done {
     std::fs::create_dir_all(dir)?;
     win::STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -151,6 +141,12 @@ pub fn paint(dir: &Path) -> Done {
         go(&mut o, &[Said::Char(c)]);
     }
     s.overlay("marks", &mut o)?;
+    // The colours come out under the mouse.
+    let well = |i: i32| p(639. + 28. * i as f32, 680.);
+    go(&mut o, &[Said::Move(well(0))]);
+    s.overlay("marks-inks", &mut o)?;
+    go(&mut o, &[Said::Move(well(2)), Said::Down(well(2)), Said::Up(well(2))]);
+    s.overlay("marks-green", &mut o)?;
     go(&mut o, &[Said::Down(p(500., 610.)), Said::Up(p(500., 610.))]);
     s.set.theme = "Lilac".into();
     s.overlay("marks-light", &mut o)?;
@@ -219,11 +215,11 @@ pub fn paint(dir: &Path) -> Done {
             s.write_panel(&format!("{name}{tail}"), x.panel.look(), ground)?;
         }
         let items = [
-            ("camera", "Screenshot", "PrtSc"),
-            ("video-camera", "Record video", "Shift PrtSc"),
-            ("folder-open", "Open folder", ""),
-            ("gear-six", "Settings", ""),
-            ("power", "Quit", ""),
+            ("camera-fill", "Screenshot", "PrtSc"),
+            ("video-camera-fill", "Record video", "Shift PrtSc"),
+            ("folder-simple-fill", "Open folder", ""),
+            ("gear-six-fill", "Settings", ""),
+            ("power-bold", "Quit", ""),
         ];
         let items = items
             .iter()
@@ -233,17 +229,28 @@ pub fn paint(dir: &Path) -> Done {
                 label: (*label).to_owned(),
                 key,
                 number,
+                on: false,
+                dot: None,
             })
             .collect();
         let mut m = Menu::new(&g, items, P::default(), false, 240., true)?;
-        glass(&g, &picture, &mut m.panel)?;
         m.step(&t, false)?;
         let at = m.panel.place;
         m.hear(Said::Move(p(at.x + 60., at.y + 60.)));
         m.step(&t, false)?;
         s.write_panel(&format!("menu{tail}"), m.panel.look(), ground)?;
+        let all = theme::all().enumerate().map(|(number, x)| Item {
+            icon: None,
+            label: x.name.to_owned(),
+            key: "",
+            number,
+            on: x.name == theme,
+            dot: Some((x.shell, x.accent)),
+        });
+        let mut m = Menu::new(&g, all.collect(), P::default(), false, 190., false)?;
+        m.step(&t, false)?;
+        s.write_panel(&format!("themes{tail}"), m.panel.look(), ground)?;
         let mut x = Toast::new(&g, "Couldn't save the screenshot: the disk is full. It is in the clipboard.", true)?;
-        glass(&g, &picture, &mut x.panel)?;
         x.step(&t, false)?;
         s.write_panel(&format!("toast{tail}"), x.panel.look(), ground)?;
     }

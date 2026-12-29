@@ -11,7 +11,7 @@ use crate::{
     geometry::{P, p, r},
     gfx::Gfx,
     panel::{Panel, Touch, free_place},
-    theme::Theme,
+    theme::{Rgba, Theme},
     ui::{Hand, quint},
     win::{self, Said},
 };
@@ -22,6 +22,10 @@ pub struct Item {
     pub label: String,
     pub key: &'static str,
     pub number: usize,
+    /// The one that counts now.
+    pub on: bool,
+    /// Ground and accent of a theme.
+    pub dot: Option<(Rgba, Rgba)>,
 }
 
 pub struct Menu {
@@ -30,6 +34,8 @@ pub struct Menu {
     picked: Option<usize>,
     /// The ground slides for the mouse and jumps for the keys.
     by_keys: bool,
+    /// Black like the other bars; from the settings it has their theme.
+    black: bool,
 }
 
 pub enum Chosen {
@@ -53,13 +59,13 @@ impl Menu {
         let y = y
             .min(free.bottom() - h - 8. * scale)
             .max(free.y + 8. * scale);
-        let mut panel = Panel::new(g, Touch::Keys, p(x, y), size, scale)?;
-        panel.be_glass();
+        let panel = Panel::new(g, Touch::Keys, p(x, y), size, scale)?;
         Ok(Self {
             panel,
+            picked: items.iter().position(|i| i.on),
             items,
-            picked: None,
             by_keys: false,
+            black: of_tray,
         })
     }
 
@@ -117,7 +123,8 @@ impl Menu {
 
     pub fn step(&mut self, t: &Theme, lively: bool) -> Result<()> {
         let (items, picked, keys) = (&self.items, self.picked, self.by_keys);
-        self.panel.paint(t, lively, |ui, q| {
+        let t = if self.black { t.black() } else { *t };
+        self.panel.paint(&t, lively, |ui, q| {
             let a = ui.glide_from(("in", 0), 0., 1., 150., quint);
             ui.s.alpha = a;
             let q = q.shift(p(0., 6. * (1. - a)));
@@ -143,9 +150,20 @@ impl Menu {
                     ui.glyph(icon, r(x - 1., row.y + 7., 18., 18.), ui.t.ink.over(0.8, ui.t.float));
                     x += 27.;
                 }
-                ui.text(&item.label, r(x, row.y, 0., ROW), 14., 500, ui.t.ink);
-                let w = ui.wide(item.key, 12., 500);
-                ui.text(item.key, r(row.right() - 10. - w, row.y, 0., ROW), 12., 500, ui.t.small);
+                if let Some((ground, accent)) = item.dot {
+                    let m = p(x + 8., row.middle().y);
+                    let q = r(m.x - 8., m.y - 8., 16., 16.);
+                    ui.fill(q, 8., ground);
+                    ui.frame(q, 8., 0.75, ui.t.ink.a(0.3));
+                    ui.fill(q.grow(-5.), 3., accent);
+                    x += 27.;
+                }
+                if item.on {
+                    ui.glyph("check-bold", r(row.right() - 25., row.y + 8.5, 15., 15.), ui.t.ink);
+                }
+                ui.text(&item.label, r(x, row.y, 0., ROW), 14., 400, ui.t.ink);
+                let w = ui.wide(item.key, 12., 400);
+                ui.text(item.key, r(row.right() - 10. - w, row.y, 0., ROW), 12., 400, ui.t.small);
             }
         })
     }

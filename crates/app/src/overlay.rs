@@ -23,7 +23,7 @@ use crate::{
     marks::{self, Mark, Shape, TOOLS, Tool},
     text_field::Field,
     theme::{INKS, RED, Rgba, Theme, WHITE},
-    ui::{BAR, BUTTON, Button, Hand, Kind, PAD, State, Ui, quint, square},
+    ui::{BAR, BUTTON, Button, Hand, Id, Kind, PAD, State, Ui, quint, square},
     win::{self, Said, Sort},
 };
 
@@ -32,8 +32,6 @@ struct Screen {
     surface: Surface,
     display: Display,
     shot: Option<ID2D1Bitmap1>,
-    /// The shot as the glass of the bars lets it through.
-    glass: Option<ID2D1Bitmap1>,
 }
 
 enum Phase {
@@ -184,7 +182,6 @@ impl Overlay {
                 hwnd,
                 display,
                 shot: None,
-                glass: None,
             });
         }
         self.broken = self.screens.is_empty();
@@ -261,7 +258,6 @@ impl Overlay {
         for s in &mut self.screens {
             s.display.refresh();
             s.shot = Some(freeze::shoot(&self.g, &s.display)?);
-            s.glass = None;
         }
         self.shots = self
             .screens
@@ -340,7 +336,6 @@ impl Overlay {
                 let _ = ShowWindow(s.hwnd, SW_HIDE);
             }
             s.shot = None;
-            s.glass = None;
         }
         self.shots.clear();
         self.windows.clear();
@@ -998,11 +993,8 @@ impl Overlay {
             return Ok(());
         }
         self.dirty = false;
-        if let Some(s) = self.screens.get_mut(self.home)
-            && let (None, Some(b)) = (&s.glass, &s.shot)
-        {
-            s.glass = self.g.frost(b, 30. * s.display.scale).ok();
-        }
+        // One with the bar of a recording, in every theme.
+        let t = &t.black();
         let mut screens = std::mem::take(&mut self.screens);
         let mut state = std::mem::take(&mut self.state);
         state.alpha = 1.;
@@ -1029,7 +1021,7 @@ impl Overlay {
             };
             for (i, s) in screens.iter_mut().enumerate() {
                 let place = s.display.place;
-                let (shot, glass) = (s.shot.clone(), s.glass.clone());
+                let shot = s.shot.clone();
                 let result = g.draw(&mut s.surface, || match &self.phase {
                     Phase::Fly {
                         picture,
@@ -1047,11 +1039,7 @@ impl Overlay {
                         if let Some(b) = &shot {
                             g.image(b, r(0., 0., place.w, place.h), None, 1., true);
                         }
-                        self.paint_area(&g, t, place, s.display.scale, hole, dark);
-                        ui.glass = glass.clone().map(|b| {
-                            let k = s.display.scale;
-                            (b, r(0., 0., place.w / k, place.h / k))
-                        });
+                        self.paint_area(&g, place, s.display.scale, hole, dark);
                         if i == self.home {
                             g.place(s.display.scale, P::default());
                             self.paint_bars(&mut ui, set, place, s.display.scale);
@@ -1071,7 +1059,7 @@ impl Overlay {
         done
     }
 
-    fn paint_area(&self, g: &Gfx, t: &Theme, place: R, k: f32, hole: R, dark: f32) {
+    fn paint_area(&self, g: &Gfx, place: R, k: f32, hole: R, dark: f32) {
         let q = hole.shift(p(-place.x, -place.y));
         let all = r(0., 0., place.w, place.h);
         let night = Rgba::hex(0x08090c);
@@ -1094,13 +1082,11 @@ impl Overlay {
         }
         let edge = if self.video {
             RED
-        } else if aiming && !pulled {
-            t.accent
         } else {
             WHITE
         };
         if aiming && !pulled && !whole && !self.video {
-            g.fill(q, self.radius, t.accent.a(0.16 * dark));
+            g.fill(q, self.radius, WHITE.a(0.08 * dark));
         }
         if whole {
             g.frame(q, 0., 3. * k, edge.a(dark));
@@ -1152,7 +1138,7 @@ impl Overlay {
         } else {
             format!("{}, {}", self.mouse.x, self.mouse.y)
         };
-        let wide = ui.wide(&s, 12.5, 500).ceil() + 24.;
+        let wide = ui.wide(&s, 12.5, 400).ceil() + 24.;
         self.chip(ui, &s, "", p(lens.middle().x - wide / 2., lens.bottom() + 8.));
     }
 
@@ -1161,17 +1147,17 @@ impl Overlay {
     }
 
     fn chip(&self, ui: &Ui, s: &str, extra: &str, at: P) {
-        let w = ui.wide(s, 12.5, 500);
+        let w = ui.wide(s, 12.5, 400);
         let more = if extra.is_empty() {
             0.
         } else {
-            8. + ui.wide(extra, 12.5, 500)
+            8. + ui.wide(extra, 12.5, 400)
         };
         let q = r(at.x, at.y, (w + more).ceil() + 24., 26.);
         ui.floating(q, 13.);
-        ui.text(s, r(q.x + 12., q.y, 0., 26.), 12.5, 500, ui.t.ink);
+        ui.text(s, r(q.x + 12., q.y, 0., 26.), 12.5, 400, ui.t.ink);
         if !extra.is_empty() {
-            ui.text(extra, r(q.x + 20. + w, q.y, 0., 26.), 12.5, 500, ui.t.small);
+            ui.text(extra, r(q.x + 20. + w, q.y, 0., 26.), 12.5, 400, ui.t.small);
         }
     }
 
@@ -1231,7 +1217,9 @@ impl Overlay {
                 } else {
                     (area.bottom() - 66.).min(h - 66.)
                 };
-                let x = (area.middle().x - wide / 2.).clamp(8., (w - wide - 8.).max(8.));
+                // So that nothing moves under the mouse when the colours open.
+                let most = wide + if self.video { 0. } else { INKS_MORE };
+                let x = (area.middle().x - wide / 2.).clamp(8., (w - most - 8.).max(8.));
                 let a = ui.glide_from(("bar", 1), 0., 1., 150., quint);
                 ui.s.alpha = a;
                 let size = format!("{} × {}", self.area.w.round(), self.area.h.round());
@@ -1258,13 +1246,13 @@ impl Overlay {
 
     fn mode_bar(&self, ui: &mut Ui, w: f32, bottom: f32, ghost: bool) {
         let t = *ui.t;
-        let photo = Button::word(("mode", 0), "camera", "Photo");
-        let video = Button::word(("mode", 1), "video-camera", "Video");
-        let full = Button::icon(("full", 0), "monitor", "Whole screen  Enter");
-        let gear = Button::icon(("gear", 0), "gear-six", "Settings");
-        let close = Button::icon(("close", 0), "x", "Close  Esc");
+        let photo = Button::word(("mode", 0), "camera-fill", "Photo");
+        let video = Button::word(("mode", 1), "video-camera-fill", "Video");
+        let full = Button::icon(("full", 0), "monitor-fill", "Whole screen  Enter");
+        let gear = Button::icon(("gear", 0), "gear-six-fill", "Settings");
+        let close = Button::icon(("close", 0), "x-bold", "Close  Esc");
         let (a, b) = (ui.button_wide(&photo), ui.button_wide(&video));
-        let whole = 2. * PAD + 3. * BUTTON + 4. + 2. * 13. + a + b + 2.;
+        let whole = 2. * PAD + 3. * BUTTON + 4. + 2. * 8. + a + b + 2.;
         let q = r(((w - whole) / 2.).round(), bottom - BAR, whole, BAR);
         if !ghost {
             ui.hit(("bar", 0), q, Hand::Arrow, "");
@@ -1273,17 +1261,15 @@ impl Overlay {
         let y = q.y + PAD;
         let mut x = q.x + PAD;
         x += ui.button(&close, p(x, y)) + 6.;
-        ui.line(x, y + 8.);
-        x += 7.;
-        ui.fill(r(x, y, a + b + 2., BUTTON), BUTTON / 2., t.ink.a(0.08));
+        x += 2.;
+        ui.fill(r(x, y, a + b + 2., BUTTON), BUTTON / 2., t.ink.a(0.12));
         let (pa, pb) = (r(x, y, a, BUTTON), r(x + a + 2., y, b, BUTTON));
-        ui.slide("mode", if self.video { pb } else { pa }, BUTTON / 2., t.ink.a(0.16));
+        ui.slide("mode", if self.video { pb } else { pa }, BUTTON / 2., t.ink);
         let on = |v| if self.video == v { Kind::On } else { Kind::Plain };
         ui.button(&photo.kind(on(false)), p(pa.x, y));
         ui.button(&video.kind(on(true)), p(pb.x, y));
         x = pb.right() + 6.;
-        ui.line(x, y + 8.);
-        x += 7.;
+        x += 2.;
         x += ui.button(&full, p(x, y)) + 4.;
         ui.button(&gear, p(x, y));
         if ghost {
@@ -1295,72 +1281,83 @@ impl Overlay {
         if self.video {
             Button::word(("done", 0), "record-fill", "Record").kind(Kind::Red)
         } else {
-            Button {
-                icon: None,
-                ..Button::word(("done", 0), "check", "Done").kind(Kind::Main)
-            }
+            Button::icon(("done", 0), "check-bold", "Done  Enter").kind(Kind::Main)
         }
     }
 
+    /// While the colours are not open.
     fn tools_wide(&self, ui: &Ui) -> f32 {
         let end = ui.button_wide(&self.done_button());
         if self.video {
-            2. * PAD + 2. * BUTTON + 4. + 13. + BUTTON + 6. + end
+            2. * PAD + 3. * BUTTON + 4. + 8. + 8. + end
         } else {
-            2. * PAD + 5. * BUTTON + 4. * 4. + 13. + 6. * 28. + 13. + 2. * BUTTON + 4. + 6. + end
+            2. * PAD + 8. * BUTTON + 4. * 4. + 6. + 4. + 4. + 8. + end
         }
     }
 
     fn tools(&self, ui: &mut Ui, set: &Settings, at: P, wide: f32) {
         let t = *ui.t;
-        let q = r(at.x, at.y, wide, BAR);
+        const OPEN: Id = ("inks", 1);
+        let open = ui.at(OPEN, 220., quint);
+        let q = r(at.x, at.y, wide + INKS_MORE * open, BAR);
         ui.hit(("bar", 1), q, Hand::Arrow, "");
         ui.floating(q, BAR / 2.);
         let (mut x, y) = (q.x + PAD, q.y + PAD);
-        let line = |ui: &Ui, x: &mut f32| {
-            ui.line(*x + 6., y + 8.);
-            *x += 13.;
-        };
+        let close = |tip| Button::icon(("close", 0), "x-bold", tip);
         if self.video {
-            x += sound_buttons(ui, set.system_sound, set.microphone, self.levels, p(x, y));
-            line(ui, &mut x);
-            x += ui.button(&Button::icon(("close", 0), "x", "Close  Esc"), p(x, y)) + 6.;
+            x += sound_buttons(ui, set.system_sound, set.microphone, self.levels, p(x, y)) + 8.;
+            x += ui.button(&close("Close  Esc"), p(x, y)) + 8.;
         } else {
             const STEP: f32 = BUTTON + 4.;
             let picked = TOOLS.iter().position(|i| i.0 == self.tool).unwrap_or(0);
-            ui.slide("tool", r(x + picked as f32 * STEP, y, BUTTON, BUTTON), BUTTON / 2., t.ink.a(0.18));
+            ui.slide("tool", r(x + picked as f32 * STEP, y, BUTTON, BUTTON), BUTTON / 2., t.ink);
             for (i, (tool, _, icon, tip, _)) in TOOLS.iter().enumerate() {
                 let b = Button::icon(("tool", i as u16), icon, tip);
                 ui.button(&b.kind(if *tool == self.tool { Kind::On } else { Kind::Plain }), p(x, y));
                 x += STEP;
             }
-            x -= 4.;
-            line(ui, &mut x);
-            for (i, ink) in INKS.iter().enumerate() {
+            x += 2.;
+            // One dot; under the mouse the others come out of it.
+            let well = r(x, y, BUTTON + INKS_MORE * open, BUTTON);
+            ui.hit(("inks", 0), well, Hand::Finger, "");
+            let focus = ui.s.focus.is_some_and(|f| f.0 == "inks" || f.0 == "ink");
+            let free = matches!(self.drag, Drag::None);
+            let want = focus || free && ui.s.mouse.is_some_and(|m| well.has(m));
+            let open = ui.glide(OPEN, if want { 1. } else { 0. }, 220., quint);
+            let from = well.x + BUTTON / 2.;
+            let others = (0..INKS.len()).filter(|i| *i != self.ink);
+            for i in others.chain([self.ink]) {
                 let id = ("ink", i as u16);
-                let place = r(x, y + 4., 28., 28.);
-                ui.hit(id, place, Hand::Finger, "");
                 let on = i == self.ink;
-                let want = if on { 7.5 } else if ui.is_hot(id) { 10.3 } else { 9. };
-                let n = ui.glide(id, want, 150., quint);
-                let m = place.middle();
-                let dot = r(m.x - n, m.y - n, 2. * n, 2. * n);
-                ui.fill(dot, n, Rgba::parse(ink).unwrap_or(RED));
-                ui.frame(dot, n, 0.75, t.ink.a(0.25));
-                if on || ui.s.focus == Some(id) {
-                    ui.frame(r(m.x - 11.5, m.y - 11.5, 23., 23.), 11.5, 2., t.ink);
+                if !on && open <= 0. {
+                    continue;
                 }
-                x += 28.;
+                let m = p(from + (i as f32 * 28.) * open, y + BUTTON / 2.);
+                if open > 0.5 {
+                    ui.hit(id, r(m.x - 14., m.y - 16., 28., 32.), Hand::Finger, "");
+                }
+                let n = if on && want { 7.5 } else if open > 0.5 && ui.is_hot(id) { 10.3 } else { 9. };
+                let n = ui.glide(id, n, 150., quint);
+                let dot = r(m.x - n, m.y - n, 2. * n, 2. * n);
+                let seen = if on { 1. } else { open };
+                ui.fill(dot, n, Rgba::parse(INKS[i]).unwrap_or(RED).a(seen));
+                ui.frame(dot, n, 0.75, t.ink.a(0.3 * seen));
+                if on || ui.s.focus == Some(id) {
+                    ui.frame(r(m.x - 11.5, m.y - 11.5, 23., 23.), 11.5, 2., t.ink.a(open));
+                }
             }
-            line(ui, &mut x);
-            let undo = Button::icon(("undo", 0), "arrow-counter-clockwise", "Undo  Ctrl Z");
+            x = q.right() - PAD - 3. * BUTTON - 12.;
+            let undo = Button::icon(("undo", 0), "arrow-counter-clockwise-bold", "Undo  Ctrl Z");
             let kind = if self.steps.is_empty() && self.words.is_none() { Kind::Dead } else { Kind::Plain };
             x += ui.button(&undo.kind(kind), p(x, y)) + 4.;
-            x += ui.button(&Button::icon(("close", 0), "x", "Discard  Esc"), p(x, y)) + 6.;
+            x += ui.button(&close("Discard  Esc"), p(x, y)) + 8.;
         }
         ui.button(&self.done_button(), p(x, y));
     }
 }
+
+/// How much wider the bar is while all colours are seen.
+const INKS_MORE: f32 = 5. * 28.;
 
 /// Two buttons that fill up with what is heard. Also in the bar of a recording.
 /// Returns their width.

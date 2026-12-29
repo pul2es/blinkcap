@@ -23,11 +23,11 @@ pub enum Tool {
 
 /// Tool, name in the settings, icon, tip and key.
 pub const TOOLS: [(Tool, &str, &str, &str, u16); 5] = [
-    (Tool::Arrow, "arrow", "arrow-up-right", "Arrow  A", b'A' as u16),
-    (Tool::Box, "box", "square", "Box  B", b'B' as u16),
-    (Tool::Pen, "pen", "pencil-simple", "Pen  P", b'P' as u16),
-    (Tool::Text, "text", "text-t", "Text  T", b'T' as u16),
-    (Tool::Blur, "blur", "drop-half", "Blur  U", b'U' as u16),
+    (Tool::Arrow, "arrow", "arrow-up-right-bold", "Arrow  A", b'A' as u16),
+    (Tool::Box, "box", "square-bold", "Box  B", b'B' as u16),
+    (Tool::Pen, "pen", "pencil-simple-fill", "Pen  P", b'P' as u16),
+    (Tool::Text, "text", "text-t-bold", "Text  T", b'T' as u16),
+    (Tool::Blur, "blur", "drop-half-bottom-fill", "Blur  U", b'U' as u16),
 ];
 
 #[derive(Clone)]

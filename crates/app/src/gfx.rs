@@ -29,9 +29,11 @@ macro_rules! icons {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../assets/icons/", $name, ".svg")))),*] };
 }
 const ICONS: &[(&str, &str)] = icons![
-    "camera" "video-camera" "monitor" "gear-six" "x" "arrow-up-right" "square" "pencil-simple"
-    "text-t" "drop-half" "arrow-counter-clockwise" "check" "copy" "folder-open" "speaker-high"
-    "speaker-slash" "microphone-slash" "power" "caret-down"
+    "x" "speaker-slash" "microphone-slash"
+    "x-bold" "arrow-up-right-bold" "square-bold" "text-t-bold" "arrow-counter-clockwise-bold"
+    "check-bold" "copy-bold" "power-bold" "caret-up-down-bold"
+    "camera-fill" "video-camera-fill" "monitor-fill" "gear-six-fill" "pencil-simple-fill"
+    "drop-half-bottom-fill" "folder-simple-fill" "stop-fill"
     "record-fill" "play-fill" "pause-fill" "speaker-high-fill" "microphone-fill" "trash-fill"
 ];
 const GLYPH: &str = include_str!("../assets/tray.svg");
@@ -550,55 +552,26 @@ impl Gfx {
         }
     }
 
-    /// What glass over this picture lets through: a quarter of its size, very soft, with
-    /// stronger colours. Not while something is painted.
-    pub fn frost(&self, b: &ID2D1Bitmap1, soft: f32) -> Result<ID2D1Bitmap1> {
+    /// A soft light in `q`, strongest at `at`.
+    pub fn glow(&self, q: R, at: P, wide: f32, high: f32, c: Rgba) {
         unsafe {
-            let size = b.GetSize();
-            let (w, h) = ((size.width / 4.).ceil().max(1.), (size.height / 4.).ceil().max(1.));
-            let blank = || self.blank(w as u32, h as u32, D2D1_BITMAP_OPTIONS_TARGET);
-            let (small, out) = (blank()?, blank()?);
-            let on = |target: &ID2D1Bitmap1, paint: &dyn Fn()| {
-                self.dc.SetTarget(target);
-                self.dc.BeginDraw();
-                self.place(1., P::default());
-                self.dc.Clear(None);
-                paint();
-                let end = self.dc.EndDraw(None, None);
-                self.dc.SetTarget(None);
-                end
+            let stops = [(0., 1.), (0.25, 0.8), (0.5, 0.42), (0.75, 0.12), (1., 0.)].map(|(position, k)| D2D1_GRADIENT_STOP {
+                position,
+                color: colour(c.a(k)),
+            });
+            let rt: &ID2D1RenderTarget = &self.dc;
+            let Ok(stops) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return;
             };
-            on(&small, &|| self.image(b, R { x: 0., y: 0., w, h }, None, 1., false))?;
-            let blur = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            blur.SetInput(0, &small, true);
-            blur.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &(soft / 4.).to_ne_bytes(),
-            )?;
-            blur.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &D2D1_BORDER_MODE_HARD.0.to_ne_bytes(),
-            )?;
-            let strong = self.dc.CreateEffect(&CLSID_D2D1Saturation)?;
-            strong.SetInput(0, &blur.GetOutput()?, true);
-            strong.SetValue(
-                D2D1_SATURATION_PROP_SATURATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &1.6f32.to_ne_bytes(),
-            )?;
-            let seen = strong.GetOutput()?;
-            on(&out, &|| {
-                self.dc.DrawImage(
-                    &seen,
-                    None,
-                    None,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-            })?;
-            Ok(out)
+            let shape = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: v(at),
+                gradientOriginOffset: v(P::default()),
+                radiusX: wide,
+                radiusY: high,
+            };
+            if let Ok(brush) = self.dc.CreateRadialGradientBrush(&shape, None, &stops) {
+                self.dc.FillRectangle(&rect(q), &brush);
+            }
         }
     }
 

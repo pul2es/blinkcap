@@ -7,7 +7,6 @@ use std::rc::Rc;
 use windows::{
     Win32::{
         Foundation::HWND,
-        Graphics::Direct2D::ID2D1Bitmap1,
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         UI::WindowsAndMessaging::*,
     },
@@ -16,7 +15,7 @@ use windows::{
 
 use crate::{
     geometry::{P, R, p, r},
-    gfx::{Gfx, Image, Surface},
+    gfx::{Gfx, Surface},
     theme::Theme,
     ui::{State, Ui},
     win::{self, Sort},
@@ -38,8 +37,6 @@ pub struct Panel {
     shown: bool,
     /// The part of the body that is touched, logical; all of it if None.
     part: Option<R>,
-    /// The desktop under the panel when it came, made soft.
-    glass: Option<ID2D1Bitmap1>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,7 +69,6 @@ impl Panel {
             dirty: true,
             shown: false,
             part: None,
-            glass: None,
         };
         panel.state.forget();
         panel.move_to(place);
@@ -134,24 +130,6 @@ impl Panel {
         }
     }
 
-    /// Looks through to the desktop as it is now. For what stays for a short while only.
-    pub fn be_glass(&mut self) {
-        if !win::on_stage()
-            && let Ok(i) = crate::freeze::blit(self.under())
-        {
-            self.lie_on(&i);
-        }
-    }
-
-    /// What the glass has to know of the desktop.
-    pub fn under(&self) -> R {
-        self.place.grow(24. * self.scale).whole()
-    }
-
-    pub fn lie_on(&mut self, under: &Image) {
-        self.glass = self.g.bitmap(under).and_then(|b| self.g.frost(&b, 26. * self.scale)).ok();
-    }
-
     pub fn show(&mut self) {
         self.shown = true;
         for h in [Some(self.seen), self.touched].into_iter().flatten() {
@@ -189,11 +167,9 @@ impl Panel {
         let edge = ((self.surface.w as f32 - self.place.w) / 2.).round();
         let scale = self.scale;
         let state = &mut self.state;
-        let glass = self.glass.clone().map(|b| (b, body.grow(24.)));
         g.draw(&mut self.surface, || {
             g.place(scale, p(edge, edge));
             let mut ui = Ui::new(&g, t, state, lively);
-            ui.glass = glass;
             f(&mut ui, body);
         })?;
         if !self.shown {

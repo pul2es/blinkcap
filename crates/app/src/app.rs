@@ -115,7 +115,8 @@ struct Plan {
 #[derive(PartialEq)]
 enum MenuOf {
     Tray,
-    Microphones,
+    /// A choice in the settings.
+    List(&'static str),
 }
 
 pub struct App {
@@ -1216,18 +1217,24 @@ impl App {
             }
             A::CheckNow => self.updater.check_now(),
             A::Restart => self.apply_update(),
-            A::Microphones(q) => {
-                let one = |label: &str, number| Item {
-                    icon: None,
-                    label: label.to_owned(),
-                    key: "",
-                    number,
-                };
-                let mut items = vec![one("Windows default", 0)];
-                for (i, m) in self.microphones.iter().enumerate().take(12) {
-                    items.push(one(&settings_window::cut(&m.name, 42), i + 1));
-                }
-                self.show_menu(items, p(q.right(), q.bottom()), false, 320., MenuOf::Microphones);
+            A::List(name, q) => {
+                let Some(w) = &self.window else { return };
+                let (all, picked) = w.list(name, &self.set);
+                let themes: Vec<_> = if name == "theme" { theme::all().map(|t| (t.shell, t.accent)).collect() } else { vec![] };
+                let items = all
+                    .into_iter()
+                    .enumerate()
+                    .map(|(number, label)| Item {
+                        icon: None,
+                        label,
+                        key: "",
+                        number,
+                        on: number == picked,
+                        dot: themes.get(number).copied(),
+                    })
+                    .collect();
+                let wide = if name == "mics" { 340. } else { 190. };
+                self.show_menu(items, p(q.right(), q.bottom()), false, wide, MenuOf::List(name));
             }
         }
     }
@@ -1275,16 +1282,18 @@ impl App {
             label: label.to_owned(),
             key,
             number,
+            on: false,
+            dot: None,
         };
         let items = if self.bar.is_some() {
             vec![one("stop-fill", "Stop recording", shift, 5)]
         } else {
             vec![
-                one("camera", "Screenshot", if key { "PrtSc" } else { "" }, 0),
-                one("video-camera", "Record video", shift, 1),
-                one("folder-open", "Open folder", "", 2),
-                one("gear-six", "Settings", "", 3),
-                one("power", "Quit", "", 4),
+                one("camera-fill", "Screenshot", if key { "PrtSc" } else { "" }, 0),
+                one("video-camera-fill", "Record video", shift, 1),
+                one("folder-simple-fill", "Open folder", "", 2),
+                one("gear-six-fill", "Settings", "", 3),
+                one("power-bold", "Quit", "", 4),
             ]
         };
         self.show_menu(items, win::mouse(), true, 240., MenuOf::Tray);
@@ -1292,12 +1301,11 @@ impl App {
 
     fn chosen(&mut self, i: usize) {
         let of = self.menu.take().map(|m| m.1);
-        if of == Some(MenuOf::Microphones) {
-            self.set.microphone_id = i
-                .checked_sub(1)
-                .and_then(|i| self.microphones.get(i))
-                .map(|m| m.id.clone());
-            self.keep();
+        if let Some(MenuOf::List(name)) = of {
+            if let Some(w) = &self.window {
+                w.choose(name, i, &mut self.set);
+                self.asked(settings_window::Asked::Changed);
+            }
             return self.refresh();
         }
         match i {
