@@ -40,7 +40,7 @@ pub struct RecordBar {
     ticked: Option<Instant>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pressed {
     Pause,
     Sound,
@@ -142,6 +142,8 @@ impl RecordBar {
     fn wants_open(&self) -> bool {
         self.ending.is_none()
             && (self.over
+                // How to go on has to be in sight.
+                || self.paused
                 || self.hold.is_some()
                 || self.panel.state.down.is_some()
                 || self.born.elapsed() < GREET
@@ -256,12 +258,14 @@ impl RecordBar {
                 }
             })?;
         }
+        self.panel.dirty |= self.open != self.wants_open();
         if self.counting.is_some() || !self.panel.wants_frame() {
             return Ok(());
         }
         let (time, paused, levels) = (clock(self.time), self.paused, self.levels);
         let (ending, heard, open) = (self.ending, self.heard, self.wants_open());
         self.open = open;
+        let sound = ending.is_none() && (set.system_sound || set.microphone);
         let beat = (self.born.elapsed().as_secs_f32() * 3.6).cos() * 0.5 + 0.5;
         let mut part = None;
         self.panel.paint(&t.black(), lively, |ui, all| {
@@ -270,7 +274,7 @@ impl RecordBar {
             let k = ui.glide(("open", 0), if open { 1. } else { 0. }, 260., quint);
             let words = ending.unwrap_or(&time);
             let text = ui.wide(words, 14., 600).ceil();
-            let wave = if ending.is_some() { 0. } else { BARS as f32 * 4.5 + 8. };
+            let wave = if sound { BARS as f32 * 4.5 + 8. } else { 0. };
             // The dot, the time and the wave; then the buttons.
             let first = 18. + text + wave;
             let small = r(0., 0., 28. + first, LOW);
@@ -293,7 +297,7 @@ impl RecordBar {
             let ink = if paused { ui.t.small } else { WHITE };
             ui.text(words, r(x, q.y, 0., q.h), 14., 600, ink);
             x += text;
-            if ending.is_none() {
+            if sound {
                 x += 10.;
                 for l in heard {
                     let h = 3. + 16. * l.sqrt();
@@ -360,6 +364,42 @@ fn corner_marks(ui: &crate::ui::Ui, q: R) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a graphics card, or the software one of Windows.
+    #[test]
+    fn it_opens_under_the_mouse_and_its_buttons_work() {
+        win::STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let g = Gfx::new().unwrap();
+        let (set, t) = (Settings::default(), graphite());
+        let mut b = RecordBar::new(&g, r(300., 200., 600., 400.), false, 1., false).unwrap();
+        b.be_small();
+        b.step(&set, &t, false).unwrap();
+        assert!(!b.open);
+        let m = b.panel.place.middle();
+        b.mouse(Some(m));
+        b.step(&set, &t, false).unwrap();
+        assert!(b.open);
+        let mut found = vec![];
+        for x in 0..SIZE.0 as i32 {
+            let at = p(b.panel.place.x + x as f32, m.y);
+            b.down(at);
+            let what = b.up(at);
+            if what.is_some() && found.last() != Some(&what) {
+                found.push(what);
+            }
+        }
+        use Pressed::*;
+        assert_eq!(found, [Pause, Sound, Mic, Discard, Stop].map(Some));
+        // Paused, it stays open without the mouse.
+        b.mouse(None);
+        b.left = None;
+        b.tick(Duration::from_secs(3), true, (0., 0.));
+        assert!(b.wants_open());
+    }
+
+    fn graphite() -> Theme {
+        crate::theme::named("Graphite")
+    }
 
     #[test]
     fn the_clock_grows_an_hour() {
