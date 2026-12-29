@@ -11,6 +11,7 @@ use crate::{
     gfx::Gfx,
     theme::{RED, Rgba, Theme, WHITE},
 };
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 pub type Id = (&'static str, u16);
 
@@ -29,7 +30,10 @@ pub enum Hand {
 
 struct Hit {
     id: Id,
+    /// Without what is rolled out of sight.
     place: R,
+    whole: R,
+    rolls: bool,
     hand: Hand,
     tip: Option<String>,
 }
@@ -120,6 +124,11 @@ impl State {
             (Some(i), true) => (i + n - 1) % n,
         }]);
     }
+    /// Where the focus is, if it can be out of sight.
+    pub fn rolled_focus(&self) -> Option<R> {
+        let f = self.focus?;
+        self.hits.iter().find(|h| h.id == f && h.rolls).map(|h| h.whole)
+    }
     pub fn forget(&mut self) {
         *self = Self {
             alpha: 1.,
@@ -139,6 +148,10 @@ pub struct Ui<'a> {
     pub now: Instant,
     /// False when Windows was told to show no animations.
     pub lively: bool,
+    /// What lies under this, made soft, and where that is.
+    pub glass: Option<(ID2D1Bitmap1, R)>,
+    /// Only here is anything clicked: the rest is rolled out of sight.
+    pub window: Option<R>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,7 +198,10 @@ impl<'a> Button<'a> {
     }
 }
 
-pub const BUTTON: f32 = 34.;
+pub const BUTTON: f32 = 36.;
+/// A bar of buttons, and the room round them.
+pub const BAR: f32 = 52.;
+pub const PAD: f32 = 8.;
 
 impl<'a> Ui<'a> {
     pub fn new(g: &'a Gfx, t: &'a Theme, s: &'a mut State, lively: bool) -> Self {
@@ -198,6 +214,8 @@ impl<'a> Ui<'a> {
             s,
             now: Instant::now(),
             lively,
+            glass: None,
+            window: None,
         }
     }
 
@@ -266,8 +284,20 @@ impl<'a> Ui<'a> {
 
     pub fn floating(&self, q: R, radius: f32) {
         self.shadow(q, radius);
-        self.fill(q, radius, self.t.float);
-        self.frame(q, radius, 1., self.t.ink.a(0.09));
+        let dark = self.t.is_dark();
+        if let Some((b, all)) = &self.glass {
+            let k = all.w / unsafe { b.GetSize() }.width;
+            self.g.cut_image(b, k, p(all.x, all.y), q, radius, self.s.alpha, false);
+            if dark {
+                self.fill(q, radius, Rgba(0., 0., 0., 0.38));
+            }
+            self.fill(q, radius, self.t.float.a(if dark { 0.56 } else { 0.74 }));
+        } else {
+            self.fill(q, radius, self.t.float);
+        }
+        // A dark hair outside, a light one inside: the edge of glass.
+        self.frame(q.grow(0.75), radius + 0.75, 0.75, Rgba(0., 0., 0., if dark { 0.5 } else { 0.16 }));
+        self.frame(q, radius, 0.75, WHITE.a(if dark { 0.2 } else { 0.8 }));
     }
 
     pub fn wide(&self, s: &str, size: f32, weight: i32) -> f32 {
@@ -306,7 +336,9 @@ impl<'a> Ui<'a> {
     pub fn hit(&mut self, id: Id, place: R, hand: Hand, tip: &str) {
         self.s.hits.push(Hit {
             id,
-            place,
+            place: self.window.map_or(place, |w| place.meet(w)),
+            whole: place,
+            rolls: self.window.is_some(),
             hand,
             tip: (!tip.is_empty()).then(|| tip.to_owned()),
         });
@@ -350,12 +382,9 @@ impl<'a> Ui<'a> {
         } else {
             8. + self.wide(b.key, 12., 500)
         };
-        let sides = if matches!(b.kind, Kind::Main | Kind::Red) {
-            26.
-        } else {
-            22.
-        };
-        (sides + 26. + self.wide(b.label, 14., 500) + key).ceil()
+        let sides = if matches!(b.kind, Kind::Main | Kind::Red) { 34. } else { 26. };
+        let icon = if b.icon.is_some() { 26. } else { 0. };
+        (sides + icon + self.wide(b.label, 14., 600) + key).ceil()
     }
 
     /// Returns its width.
@@ -369,18 +398,18 @@ impl<'a> Ui<'a> {
         let (mut ink, ground) = match b.kind {
             Kind::Plain | Kind::Dead => (t.ink.over(0.78, t.float), None),
             Kind::Off => (t.ink.over(0.5, t.float), None),
-            Kind::On => (t.on_accent, None),
+            Kind::On => (t.ink, None),
             Kind::Light => (WHITE, None),
             Kind::Main => (t.on_accent, Some((t.accent, t.on_accent))),
             Kind::Red => (WHITE, Some((RED, WHITE))),
         };
         if let Some((under, over)) = ground {
             let k = if down { 0.2 } else if hot { 0.11 } else { 0. };
-            self.fill(q, 8., over.over(k, under));
+            self.fill(q, BUTTON / 2., over.over(k, under));
         } else if b.kind != Kind::On && (hot || down) {
             let over = if b.kind == Kind::Light { WHITE } else { t.ink };
             let (h, d) = if b.kind == Kind::Light { (0.2, 0.32) } else { (0.09, 0.16) };
-            self.fill(q, 8., over.a(if down { d } else { h }));
+            self.fill(q, BUTTON / 2., over.a(if down { d } else { h }));
             if b.kind != Kind::Off {
                 ink = over;
             }
@@ -389,26 +418,32 @@ impl<'a> Ui<'a> {
             ink = ink.a(0.4);
         }
         let mut x = q.x + if b.label.is_empty() {
-            (BUTTON - 18.) / 2.
+            (BUTTON - 19.) / 2.
         } else if ground.is_some() {
-            12.
+            17.
         } else {
-            10.
+            13.
         };
         if let Some(icon) = b.icon {
             let k = self.glide((b.id.0, b.id.1 | 0x4000), if down { 0.85 } else { 1. }, 150., quint);
-            let i = r(x, q.y + 8., 18., 18.);
-            self.glyph(icon, i.grow(-9. * (1. - k)), ink);
+            let i = r(x, q.y + 8.5, 19., 19.);
+            self.glyph(icon, i.grow(-9.5 * (1. - k)), ink);
             x += 26.;
         }
         if !b.label.is_empty() {
-            x += self.text(b.label, r(x, q.y, 0., q.h), 14., 500, ink);
+            x += self.text(b.label, r(x, q.y, 0., q.h), 14., 600, ink);
             if !b.key.is_empty() {
                 self.text(b.key, r(x + 8., q.y, 0., q.h), 12., 500, t.small);
             }
         }
-        self.ring(b.id, q, 8., t.float);
+        self.ring(b.id, q, BUTTON / 2., t.float);
         q.w
+    }
+
+    fn slide_shadow(&mut self, name: &'static str, to: R) {
+        let x = self.glide((name, 0x2000), to.x, 180., quint);
+        let w = self.glide((name, 0x2001), to.w, 180., quint);
+        self.fill(r(x, to.y + 1., w, to.h), 7., Rgba(0., 0., 0., 0.13));
     }
 
     /// One ground that slides to the picked button.
@@ -419,7 +454,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn line(&self, x: f32, y: f32) {
-        self.fill(r(x, y, 1., 18.), 0., self.t.ink.a(0.13));
+        self.fill(r(x, y, 1., 20.), 0., self.t.ink.a(0.14));
     }
 
     pub fn toggle(&mut self, id: Id, on: bool, at: P) {
@@ -429,9 +464,9 @@ impl<'a> Ui<'a> {
         let k = self.glide((id.0, id.1 | 0x4000), if on { 1. } else { 0. }, 180., quint);
         let down = self.is_down(id);
         let w = self.glide((id.0, id.1 | 0x2000), if down { 21. } else { 18. }, 150., quint);
-        self.fill(q, 12., t.accent.over(k, t.ink.over(0.24, t.page)));
+        self.fill(q, 12., t.ink.over(k, t.ink.over(0.22, t.page)));
         let x = q.x + 3. + k * (34. - w);
-        self.fill(r(x, q.y + 3., w, 18.), 9., t.on_accent.over(k, WHITE));
+        self.fill(r(x, q.y + 3., w, 18.), 9., t.page.over(k, WHITE));
         if self.s.focus == Some(id) {
             self.frame(q.grow(4.), 16., 2., t.accent);
         }
@@ -450,7 +485,11 @@ impl<'a> Ui<'a> {
             places.push(r(x, y + 3., *w, 28.));
             x += w;
         }
-        self.slide(name, places[picked], 6., t.ink.over(0.18, t.page));
+        let ground = if t.is_dark() { t.ink.over(0.22, t.page) } else { t.page };
+        if !t.is_dark() {
+            self.slide_shadow(name, places[picked]);
+        }
+        self.slide(name, places[picked], 7., ground);
         for (i, q) in places.into_iter().enumerate() {
             let id = (name, i as u16);
             self.hit(id, q, Hand::Finger, "");

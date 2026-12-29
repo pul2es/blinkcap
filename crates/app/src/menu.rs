@@ -53,8 +53,10 @@ impl Menu {
         let y = y
             .min(free.bottom() - h - 8. * scale)
             .max(free.y + 8. * scale);
+        let mut panel = Panel::new(g, Touch::Keys, p(x, y), size, scale)?;
+        panel.be_glass();
         Ok(Self {
-            panel: Panel::new(g, Touch::Keys, p(x, y), size, scale)?,
+            panel,
             items,
             picked: None,
             by_keys: false,
@@ -119,7 +121,7 @@ impl Menu {
             let a = ui.glide_from(("in", 0), 0., 1., 150., quint);
             ui.s.alpha = a;
             let q = q.shift(p(0., 6. * (1. - a)));
-            ui.floating(q, 12.);
+            ui.floating(q, 14.);
             if let Some(i) = picked {
                 let y = 6. + i as f32 * ROW;
                 if keys {
@@ -129,8 +131,8 @@ impl Menu {
                 let down = ui.is_down(("item", i as u16));
                 ui.fill(
                     r(q.x + 6., q.y + y, q.w - 12., ROW),
-                    7.,
-                    ui.t.accent.over(if down { 0.28 } else { 0.17 }, ui.t.float),
+                    9.,
+                    ui.t.ink.a(if down { 0.2 } else { 0.12 }),
                 );
             }
             for (i, item) in items.iter().enumerate() {

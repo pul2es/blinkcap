@@ -37,8 +37,10 @@ impl Toast {
         let x = free.middle().x - size.0 * scale / 2.;
         let y = free.bottom() - (size.1 + 40.) * scale;
         let read = Duration::from_millis(2200 + 45 * text.chars().count() as u64);
+        let mut panel = Panel::new(g, Touch::None, p(x, y), size, scale)?;
+        panel.be_glass();
         Ok(Self {
-            panel: Panel::new(g, Touch::None, p(x, y), size, scale)?,
+            panel,
             text: text.to_owned(),
             bad,
             until: Instant::now() + read,
@@ -63,7 +65,7 @@ impl Toast {
             let a = ui.glide_from(("in", 0), 0., 1., 200., quint);
             ui.s.alpha = a * (1. - square(out.min(1.)));
             let q = q.shift(p(0., 8. * (1. - a)));
-            ui.floating(q, 12.);
+            ui.floating(q, 18.);
             let mut x = q.x + 18.;
             if bad {
                 ui.fill(crate::geometry::r(x, q.y + 18., 8., 8.), 4., RED);

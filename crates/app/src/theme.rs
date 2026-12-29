@@ -47,7 +47,7 @@ impl Rgba {
 }
 
 pub const WHITE: Rgba = Rgba::hex(0xffffff);
-pub const RED: Rgba = Rgba::hex(0xf0455a);
+pub const RED: Rgba = Rgba::hex(0xff453a);
 /// What the marks can be drawn in.
 pub const INKS: [&str; 6] = [
     "#ff3b4e", "#ffb020", "#22c07a", "#2f8cff", "#ffffff", "#14161a",
@@ -125,6 +125,23 @@ pub fn named(name: &str) -> Theme {
 }
 
 impl Theme {
+    pub fn is_dark(&self) -> bool {
+        self.page.contrast(WHITE) > self.page.contrast(Rgba::hex(0))
+    }
+
+    /// Always black, for what lies on films and pictures.
+    pub fn black(&self) -> Theme {
+        let ground = Rgba::hex(0);
+        Theme {
+            page: ground,
+            float: ground,
+            ink: WHITE,
+            small: Rgba::hex(0xa8a8ae),
+            shadow: 0.3,
+            ..*self
+        }
+    }
+
     /// All tones on the way to another theme.
     pub fn blend(self, to: Theme, t: f32) -> Theme {
         let m = |a: Rgba, b: Rgba| b.over(t, a);

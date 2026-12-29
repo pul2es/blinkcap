@@ -7,6 +7,7 @@ use std::rc::Rc;
 use windows::{
     Win32::{
         Foundation::HWND,
+        Graphics::Direct2D::ID2D1Bitmap1,
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         UI::WindowsAndMessaging::*,
     },
@@ -15,7 +16,7 @@ use windows::{
 
 use crate::{
     geometry::{P, R, p, r},
-    gfx::{Gfx, Surface},
+    gfx::{Gfx, Image, Surface},
     theme::Theme,
     ui::{State, Ui},
     win::{self, Sort},
@@ -35,6 +36,10 @@ pub struct Panel {
     pub state: State,
     pub dirty: bool,
     shown: bool,
+    /// The part of the body that is touched, logical; all of it if None.
+    part: Option<R>,
+    /// The desktop under the panel when it came, made soft.
+    glass: Option<ID2D1Bitmap1>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,6 +71,8 @@ impl Panel {
             state: State::default(),
             dirty: true,
             shown: false,
+            part: None,
+            glass: None,
         };
         panel.state.forget();
         panel.move_to(place);
@@ -109,8 +116,40 @@ impl Panel {
         };
         set(self.seen, all);
         if let Some(t) = self.touched {
-            set(t, self.place);
+            set(t, self.touch_place());
         }
+    }
+
+    fn touch_place(&self) -> R {
+        self.part.map_or(self.place, |q| {
+            q.times(self.scale).shift(p(self.place.x, self.place.y)).whole()
+        })
+    }
+
+    /// Only this part of the body is touched from now on.
+    pub fn touch_part(&mut self, part: Option<R>) {
+        if self.part != part {
+            self.part = part;
+            self.move_to(self.place);
+        }
+    }
+
+    /// Looks through to the desktop as it is now. For what stays for a short while only.
+    pub fn be_glass(&mut self) {
+        if !win::on_stage()
+            && let Ok(i) = crate::freeze::blit(self.under())
+        {
+            self.lie_on(&i);
+        }
+    }
+
+    /// What the glass has to know of the desktop.
+    pub fn under(&self) -> R {
+        self.place.grow(24. * self.scale).whole()
+    }
+
+    pub fn lie_on(&mut self, under: &Image) {
+        self.glass = self.g.bitmap(under).and_then(|b| self.g.frost(&b, 26. * self.scale)).ok();
     }
 
     pub fn show(&mut self) {
@@ -150,9 +189,11 @@ impl Panel {
         let edge = ((self.surface.w as f32 - self.place.w) / 2.).round();
         let scale = self.scale;
         let state = &mut self.state;
+        let glass = self.glass.clone().map(|b| (b, body.grow(24.)));
         g.draw(&mut self.surface, || {
             g.place(scale, p(edge, edge));
             let mut ui = Ui::new(&g, t, state, lively);
+            ui.glass = glass;
             f(&mut ui, body);
         })?;
         if !self.shown {

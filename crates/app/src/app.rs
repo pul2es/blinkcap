@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blinkcap_recorder::{Event, Microphone, Options, Quality, Recording, Rect, Target};
+use blinkcap_recorder::{Event, Microphone, Options, Quality, Recording, Recovered, Rect, Target};
 use blinkcap_system::{
     autostart, files, paths,
     print_screen::{self, Owner},
@@ -70,12 +70,14 @@ enum News {
     KeyBack(std::io::Result<()>),
     Folder { videos: bool, path: PathBuf },
     Update(update::State),
-    Recovered(Vec<PathBuf>),
+    Recovered(Vec<Recovered>),
 }
 
 /// One at a time, and each does what is wanted by then.
 static KEY: Mutex<()> = Mutex::new(());
 static KEY_WANTED: AtomicBool = AtomicBool::new(false);
+
+const SLIM_AFTER: Duration = Duration::from_secs(4);
 
 const PICTURE: i32 = 1;
 const VIDEO: i32 = 2;
@@ -150,6 +152,8 @@ pub struct App {
     update: update::State,
     microphones: Vec<Microphone>,
     leaving: bool,
+    /// Since when nothing of the app is seen; None once it has made itself small.
+    idle: Option<Instant>,
     /// The graphics card went away: begin anew, with this.
     again: Option<&'static str>,
 }
@@ -215,6 +219,7 @@ impl App {
             update: update::State::Off,
             microphones: vec![],
             leaving: false,
+            idle: Some(Instant::now()),
             again: None,
             g,
             main,
@@ -235,7 +240,7 @@ impl App {
         clean_passing();
         let (bell, videos) = (self.bell.clone(), self.videos());
         thread::spawn(move || {
-            let found = blinkcap_recorder::recover(&paths::work_dir(), &videos);
+            let found = blinkcap_recorder::recover_all(&paths::work_dir(), &videos);
             if !found.is_empty() {
                 bell.tell(News::Recovered(found));
             }
@@ -247,7 +252,7 @@ impl App {
             Some(c) => self.command(c),
             None if quiet => {}
             None if self.set.print_screen.is_none() => self.settings(Page::Welcome),
-            None => self.settings(Page::Tab(0)),
+            None => self.settings(Page::All),
         }
     }
 
@@ -293,7 +298,10 @@ impl App {
                 self.learn(n);
             }
             self.tick();
-            if self.leaving && self.recording.is_none() || self.again.is_some() {
+            if self.again.is_some() {
+                return self.finish_film();
+            }
+            if self.leaving && self.recording.is_none() {
                 return;
             }
             match self.paint() {
@@ -319,13 +327,32 @@ impl App {
         }
     }
 
-    fn rest(&self) {
+    /// While it only waits for the key it needs next to nothing.
+    fn slim(&mut self) {
+        let quiet = !self.overlay.is_open()
+            && self.thumbs.is_empty()
+            && self.bar.is_none()
+            && self.recording.is_none()
+            && self.window.is_none()
+            && self.menu.is_none()
+            && self.toast.is_none();
+        if !quiet {
+            self.idle = Some(Instant::now());
+        } else if self.idle.is_some_and(|i| i.elapsed() >= SLIM_AFTER) {
+            self.idle = None;
+            self.g.slim();
+        }
+    }
+
+    fn rest(&mut self) {
+        self.slim();
         let next = [
             self.overlay.wake(),
             self.bar.as_ref().and_then(RecordBar::wake),
             self.window.as_ref().and_then(SettingsWindow::wake),
             self.menu.as_ref().and_then(|m| m.0.panel.state.wake),
             self.toast.as_ref().map(Toast::wake),
+            self.idle.map(|i| i + SLIM_AFTER),
         ]
         .into_iter()
         .chain(self.thumbs.iter().map(Thumb::wake))
@@ -513,7 +540,7 @@ impl App {
         match c {
             Command::Capture => self.open(false),
             Command::Record => self.open(true),
-            Command::Settings => self.settings(Page::Tab(0)),
+            Command::Settings => self.settings(Page::All),
             Command::Quit => self.quit(),
         }
     }
@@ -564,7 +591,7 @@ impl App {
                 }
                 self.say("Windows could not make this picture. Try a smaller area.", true);
             }
-            Want::Settings => self.settings(Page::Tab(0)),
+            Want::Settings => self.settings(Page::All),
             Want::Done { picture, area } => self.picture(picture, area),
             Want::Record {
                 area,
@@ -946,6 +973,18 @@ impl App {
                 self.refresh();
             }
             News::Recovered(all) => {
+                // One line for all; what went wrong matters more.
+                let bad = all.iter().find_map(|r| match r {
+                    Recovered::Waiting { file, why } | Recovered::Damaged { file, why } => Some(format!(
+                        "A recording that was cut short could not be saved: {why}. It is kept in {}",
+                        file.parent().unwrap_or(file).display()
+                    )),
+                    Recovered::Saved { note: Some(n), .. } => Some(n.clone()),
+                    Recovered::Saved { .. } => None,
+                });
+                if let Some(s) = bad {
+                    return self.say(&s, true);
+                }
                 let s = match all.len() {
                     1 => "A recording that was cut short is saved in your videos.".to_owned(),
                     n => format!("{n} recordings that were cut short are saved in your videos."),
@@ -1017,7 +1056,12 @@ impl App {
             }
             Event::Failed { why, saved } => {
                 self.end_recording();
-                self.discarding = false;
+                if std::mem::take(&mut self.discarding)
+                    && let Some(f) = &saved
+                    && recycle(f)
+                {
+                    return self.say("The recording is in the Recycle Bin.", false);
+                }
                 let more = match saved {
                     Some(f) if f.starts_with(paths::work_dir()) => {
                         " What was recorded is kept and saved at the next start."
@@ -1027,6 +1071,18 @@ impl App {
                 };
                 self.say(&format!("Recording stopped: {why}.{more}"), true);
             }
+        }
+    }
+
+    /// Before the app starts anew: a film that is being written is finished first.
+    fn finish_film(&mut self) {
+        self.stop_recording();
+        let since = Instant::now();
+        while self.recording.is_some() && since.elapsed() < Duration::from_secs(20) {
+            while let Ok(n) = self.news.try_recv() {
+                self.learn(n);
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1123,10 +1179,7 @@ impl App {
     fn asked(&mut self, a: settings_window::Asked) {
         use settings_window::Asked as A;
         match a {
-            A::Close => {
-                self.window = None;
-                win::set_quiet(vec![]);
-            }
+            A::Close => self.window = None,
             A::Changed => {
                 if self.theme.name != self.set.theme {
                     self.theme_from = Some((self.theme, Instant::now()));
@@ -1145,7 +1198,7 @@ impl App {
                     self.window = None;
                 } else if welcome {
                     self.window = None;
-                    self.settings(Page::Tab(0));
+                    self.settings(Page::All);
                 }
             }
             A::Autostart(on) => self.start_with_windows(on),
@@ -1254,7 +1307,7 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 self.launch(&dir);
             }
-            3 => self.settings(Page::Tab(0)),
+            3 => self.settings(Page::All),
             4 => self.quit(),
             _ => {
                 self.stop_counting();

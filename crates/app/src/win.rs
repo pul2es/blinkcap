@@ -43,6 +43,10 @@ pub enum Said {
     Up(P),
     /// The other button.
     Back(P),
+    /// Lines to roll by, down is positive.
+    Wheel(f32),
+    /// A double click on the strip.
+    Zoom,
     Move(P),
     Leave,
     /// The mouse was taken away in the middle of a drag.
@@ -131,6 +135,8 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 say(h, Said::Up(at()));
                 let _ = ReleaseCapture();
             }
+            WM_MOUSEWHEEL => say(h, Said::Wheel(-((wp.0 >> 16) as u16 as i16 as f32) / 120.)),
+            WM_NCLBUTTONDBLCLK => say(h, Said::Zoom),
             WM_RBUTTONUP => say(h, Said::Back(at())),
             WM_CAPTURECHANGED => say(h, Said::Lost),
             WM_MOUSEMOVE => {
@@ -207,12 +213,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         (lp.0 & 0xffff) as i16 as i32,
                         ((lp.0 >> 16) & 0xffff) as i16 as i32,
                     );
-                    let free = QUIET.with_borrow(|places| {
-                        !places
-                            .iter()
-                            .any(|c| (c.0..c.1).contains(&(x - q.left)))
-                    });
-                    if y - q.top < high && x < q.right - right && free {
+                    if y - q.top < high && x < q.right - right {
                         return LRESULT(HTCAPTION as isize);
                     }
                 }
@@ -226,14 +227,6 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         LRESULT(0)
     }
-}
-
-thread_local! {
-    /// Parts of the strip that are clicked and not dragged, from left to right.
-    static QUIET: RefCell<Vec<(i32, i32)>> = RefCell::default();
-}
-pub fn set_quiet(places: Vec<(i32, i32)>) {
-    QUIET.set(places);
 }
 
 fn load(id: PCWSTR) -> HCURSOR {

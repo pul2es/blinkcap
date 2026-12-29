@@ -281,17 +281,17 @@ impl Thumb {
             let q = q.shift(p(30. * gone, 0.));
             ui.s.alpha = 1. - gone;
             ui.shadow(q, 13.);
-            ui.fill(q, 13., ui.t.float);
-            ui.frame(q.grow(1.), 14., 1., ui.t.ink.a(0.12));
-            let picture = q.grow(-PAD);
+            let picture = q;
             // Small ones have a ground of their own.
-            ui.fill(picture, 9., ui.t.ink.a(0.07));
-            ui.g.round_image(bitmap, picture, 9., ui.s.alpha);
+            ui.fill(picture, 13., ui.t.float);
+            ui.g.round_image(bitmap, picture, 13., ui.s.alpha);
+            ui.frame(q.grow(0.75), 13.75, 0.75, Rgba(0., 0., 0., 0.45));
+            ui.frame(q, 13., 1., WHITE.a(0.3));
             let k = ui.glide(("dark", 0), if over { 1. } else { 0. }, 130., quint);
             if k > 0. {
                 let was = ui.s.alpha;
                 ui.s.alpha = was * k;
-                ui.fill(picture, 9., Rgba::hex(0x0a0b0e).a(0.5));
+                ui.fill(picture, 13., Rgba::hex(0x0a0b0e).a(0.42));
                 let b = |id: Id, icon| Button::icon(id, icon, "").kind(Kind::Light);
                 ui.button(&b(("close", 0), "x"), p(q.right() - 41., q.y + 7.));
                 if ready {
@@ -305,7 +305,7 @@ impl Thumb {
             if let Some(s) = length {
                 let w = ui.wide(s, 12., 500) + 14.;
                 let c = r(q.x + 10., q.bottom() - 30., w, 20.);
-                ui.fill(c, 6., Rgba(0., 0., 0., 0.7));
+                ui.fill(c, 10., Rgba(0., 0., 0., 0.7));
                 ui.middle_text(s, c, 12., 500, WHITE);
             }
         })

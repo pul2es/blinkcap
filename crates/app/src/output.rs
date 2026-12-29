@@ -365,7 +365,7 @@ fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
 
 fn copy(owner: Option<HWND>, i: &Image, ready: Option<&[u8]>, passing: bool) -> Result<(), String> {
     // For trying the app without taking what the user has copied.
-    if cfg!(debug_assertions) && std::env::var_os("BLINKCAP_NO_CLIPBOARD").is_some() {
+    if std::env::var_os("BLINKCAP_NO_CLIPBOARD").is_some() {
         return Ok(());
     }
     // All is made before the clipboard is taken from other programs.

@@ -12,6 +12,7 @@ use crate::{
     menu::{Item, Menu},
     output,
     overlay::Overlay,
+    panel::Panel,
     record_bar::RecordBar,
     settings_window::{About, Page, SettingsWindow},
     theme::{self, Rgba},
@@ -90,6 +91,15 @@ impl Stage<'_> {
     }
 }
 
+/// As if the panel lay over the bright and the dark window of the desktop.
+fn glass(g: &Gfx, desktop: &Image, panel: &mut Panel) -> Done {
+    let q = panel.under();
+    let b = g.bitmap(desktop)?;
+    let i = g.render(q.w as u32, q.h as u32, || g.image(&b, r(-820., -250., 1920., 1080.), None, 1., true))?;
+    panel.lie_on(&i);
+    Ok(())
+}
+
 pub fn paint(dir: &Path) -> Done {
     std::fs::create_dir_all(dir)?;
     win::STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -165,21 +175,26 @@ pub fn paint(dir: &Path) -> Done {
         s.set.theme = theme.into();
         s.set.print_screen = Some(true);
         let t = theme::named(theme);
-        for (page, name) in [
-            (Page::Welcome, "welcome"),
-            (Page::Tab(0), "settings-general"),
-            (Page::Tab(1), "settings-screenshots"),
-            (Page::Tab(2), "settings-recording"),
-            (Page::Tab(3), "settings-look"),
+        for (page, high, name) in [
+            (Page::Welcome, 0., "welcome"),
+            (Page::All, 0., "settings"),
+            (Page::All, 1260., "settings-long"),
         ] {
-            let mut w = SettingsWindow::unseen(&g, page, 1.5);
-            w.paint(&s.set, &about(update::State::Newest), &t, false)?;
+            let mut w = SettingsWindow::unseen(&g, page, 1.5, high);
+            for _ in 0..2 {
+                w.paint(&s.set, &about(update::State::Newest), &t, false)?;
+            }
             s.write(&format!("{name}{tail}"), w.look())?;
         }
         let ground = if tail.is_empty() { 0x35506b } else { 0xdfe6ee };
-        for (paused, name) in [(false, "bar"), (true, "bar-paused")] {
+        for (paused, small, name) in [(false, false, "bar"), (true, false, "bar-paused"), (false, true, "bar-small")] {
             let mut b = RecordBar::new(&g, r(300., 200., 600., 400.), false, 2., false)?;
-            b.tick(Duration::from_secs(83), paused, (0.7, 0.3));
+            for i in 0..12 {
+                b.tick(Duration::from_secs(83), paused, (0.5 + 0.45 * (i as f32 * 2.1).sin(), 0.3));
+            }
+            if small {
+                b.be_small();
+            }
             s.set.microphone = !paused;
             b.step(&s.set, &t, false)?;
             s.write_panel(&format!("{name}{tail}"), b.panel.look(), ground)?;
@@ -221,12 +236,14 @@ pub fn paint(dir: &Path) -> Done {
             })
             .collect();
         let mut m = Menu::new(&g, items, P::default(), false, 240., true)?;
+        glass(&g, &picture, &mut m.panel)?;
         m.step(&t, false)?;
         let at = m.panel.place;
         m.hear(Said::Move(p(at.x + 60., at.y + 60.)));
         m.step(&t, false)?;
         s.write_panel(&format!("menu{tail}"), m.panel.look(), ground)?;
         let mut x = Toast::new(&g, "Couldn't save the screenshot: the disk is full. It is in the clipboard.", true)?;
+        glass(&g, &picture, &mut x.panel)?;
         x.step(&t, false)?;
         s.write_panel(&format!("toast{tail}"), x.panel.look(), ground)?;
     }

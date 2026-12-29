@@ -38,13 +38,20 @@ use crate::{
     win::{self, Said, Sort},
 };
 
-pub const SIZE: (f32, f32) = (640., 462.);
-const TABS: [&str; 4] = ["General", "Screenshots", "Recording", "Look"];
+const WIDE: f32 = 460.;
+const HIGH: f32 = 720.;
+/// Room at the sides of the column.
+const SIDE: f32 = 24.;
+/// The strip with the buttons of the window.
+const STRIP: f32 = 34.;
+const HEAD: f32 = STRIP + 108.;
+const FOOT: f32 = 60.;
+const WINDOW_BUTTON: f32 = 46.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Welcome,
-    Tab(usize),
+    All,
 }
 
 pub enum Asked {
@@ -77,6 +84,16 @@ pub struct SettingsWindow {
     hwnd: HWND,
     surface: Surface,
     scale: f32,
+    /// Logical.
+    size: (f32, f32),
+    /// Where it was before it filled the screen.
+    before: Option<R>,
+    /// How far the list is rolled, how long it is, and the grip on its bar.
+    rolled: f32,
+    long: f32,
+    grip: Option<(f32, f32)>,
+    /// Where the microphones are chosen.
+    mics: R,
     pub page: Page,
     pub state: State,
     pub dirty: bool,
@@ -117,19 +134,10 @@ impl SettingsWindow {
         }
         let scale = win::scale_of(hwnd);
         win::flag(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, 2);
-        let (w, h) = ((SIZE.0 * scale).round(), (SIZE.1 * scale).round());
-        let mut me = Self {
-            surface: g.surface(hwnd, w as u32, h as u32)?,
-            g: g.clone(),
-            hwnd,
-            scale,
-            page,
-            state: State::default(),
-            dirty: true,
-            logo: logo(g),
-            microphones: vec![],
-        };
-        me.state.forget();
+        let size = (WIDE, HIGH.min(free.h / scale - 24.));
+        let (w, h) = ((size.0 * scale).round(), (size.1 * scale).round());
+        let surface = g.surface(hwnd, w as u32, h as u32)?;
+        let me = Self::bare(g, hwnd, surface, page, scale, size);
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -141,16 +149,22 @@ impl SettingsWindow {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
         }
-        win::set_strip(hwnd, (42. * scale) as i32, (44. * scale) as i32);
+        me.strip();
         Ok(me)
     }
 
-    pub fn unseen(g: &Rc<Gfx>, page: Page, scale: f32) -> Self {
+    fn bare(g: &Rc<Gfx>, hwnd: HWND, surface: Surface, page: Page, scale: f32, size: (f32, f32)) -> Self {
         let mut me = Self {
-            surface: Gfx::unseen((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32),
+            surface,
             g: g.clone(),
-            hwnd: HWND::default(),
+            hwnd,
             scale,
+            size,
+            before: None,
+            rolled: 0.,
+            long: 0.,
+            grip: None,
+            mics: R::default(),
             page,
             state: State::default(),
             dirty: true,
@@ -160,6 +174,65 @@ impl SettingsWindow {
         me.state.forget();
         me
     }
+
+    /// `high` 0 is the usual height.
+    pub fn unseen(g: &Rc<Gfx>, page: Page, scale: f32, high: f32) -> Self {
+        let size = (WIDE, if high > 0. { high } else { HIGH });
+        let surface = Gfx::unseen((size.0 * scale) as u32, (size.1 * scale) as u32);
+        Self::bare(g, HWND::default(), surface, page, scale, size)
+    }
+
+    /// The window is moved by its strip, but not while it fills the screen.
+    fn strip(&self) {
+        let high = if self.before.is_some() { 0. } else { STRIP * self.scale };
+        win::set_strip(self.hwnd, high as i32, (3. * WINDOW_BUTTON * self.scale) as i32);
+    }
+
+    fn fit(&mut self, q: R) {
+        self.size = (q.w / self.scale, q.h / self.scale);
+        let _ = self.g.resize(&mut self.surface, q.w as u32, q.h as u32);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                q.x as i32,
+                q.y as i32,
+                q.w as i32,
+                q.h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.strip();
+        self.roll(0.);
+        self.dirty = true;
+    }
+
+    /// Fills the screen, or goes back.
+    fn zoom(&mut self) {
+        let to = match self.before.take() {
+            Some(q) => q,
+            None => {
+                let c = self.corner();
+                let q = r(c.x, c.y, self.size.0 * self.scale, self.size.1 * self.scale).whole();
+                self.before = Some(q);
+                free_place(q.middle())
+            }
+        };
+        win::flag(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, if self.before.is_some() { 1 } else { 2 });
+        self.fit(to);
+    }
+
+    fn view(&self) -> R {
+        r(0., HEAD, self.size.0, self.size.1 - HEAD - FOOT)
+    }
+
+    fn roll(&mut self, by: f32) {
+        let most = (self.long - self.view().h).max(0.);
+        let to = (self.rolled + by).clamp(0., most);
+        self.dirty |= to != self.rolled;
+        self.rolled = to;
+    }
+
     pub fn look(&self) -> Option<Image> {
         self.g.look(&self.surface)
     }
@@ -185,13 +258,11 @@ impl SettingsWindow {
             return;
         }
         self.scale = scale;
-        let (w, h) = ((SIZE.0 * scale).round(), (SIZE.1 * scale).round());
-        let _ = self.g.resize(&mut self.surface, w as u32, h as u32);
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        win::set_strip(self.hwnd, (42. * scale) as i32, (44. * scale) as i32);
-        self.dirty = true;
+        let c = self.corner();
+        self.before = None;
+        win::flag(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, 2);
+        let high = HIGH.min(free_place(c).h / scale - 24.);
+        self.fit(r(c.x, c.y, (WIDE * scale).round(), (high * scale).round()));
     }
 
     fn corner(&self) -> P {
@@ -208,6 +279,12 @@ impl SettingsWindow {
         match said {
             Said::Move(at) => {
                 let l = self.local(at);
+                if let Some((from, was)) = self.grip {
+                    let view = self.view();
+                    self.rolled = was;
+                    self.roll((l.y - from) * self.long / view.h);
+                    self.state.restart(("roll", 0));
+                }
                 if self.state.mouse_to(Some(l)) {
                     self.dirty = true;
                 }
@@ -219,11 +296,27 @@ impl SettingsWindow {
                 None
             }
             Said::Down(at) => {
-                self.state.press(self.local(at));
+                let l = self.local(at);
+                if self.state.press(l) == Some(("bar", 0)) {
+                    self.grip = Some((l.y, self.rolled));
+                }
                 self.dirty = true;
                 None
             }
+            Said::Lost => {
+                self.grip = None;
+                None
+            }
+            Said::Wheel(n) => {
+                self.roll(n * 104.);
+                None
+            }
+            Said::Zoom => {
+                self.zoom();
+                None
+            }
             Said::Up(at) => {
+                self.grip = None;
                 self.dirty = true;
                 let id = self.state.release(self.local(at))?;
                 self.click(id, set, about)
@@ -233,18 +326,29 @@ impl SettingsWindow {
                 self.rescale();
                 None
             }
-            Said::Key { code, shift, ctrl, again } => {
+            Said::Key { code, shift, again, .. } => {
                 self.dirty = true;
                 match VIRTUAL_KEY(code) {
                     VK_ESCAPE => Some(Asked::Close),
-                    VK_TAB if ctrl => {
-                        if let Page::Tab(i) = self.page {
-                            self.turn((i + if shift { 3 } else { 1 }) % 4);
+                    VK_TAB => {
+                        self.state.step_focus(shift);
+                        if let Some(q) = self.state.rolled_focus() {
+                            let view = self.view();
+                            let (over, under) = (q.y - 14. - view.y, q.bottom() + 14. - view.bottom());
+                            self.roll(over.min(0.) + under.max(0.));
                         }
                         None
                     }
-                    VK_TAB => {
-                        self.state.step_focus(shift);
+                    VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR | VK_HOME | VK_END => {
+                        let page = self.view().h - 52.;
+                        self.roll(match VIRTUAL_KEY(code) {
+                            VK_DOWN => 52.,
+                            VK_UP => -52.,
+                            VK_NEXT => page,
+                            VK_PRIOR => -page,
+                            VK_HOME => f32::MIN,
+                            _ => f32::MAX,
+                        });
                         None
                     }
                     VK_RETURN | VK_SPACE if !again => {
@@ -258,19 +362,15 @@ impl SettingsWindow {
         }
     }
 
-    fn turn(&mut self, i: usize) {
-        self.page = Page::Tab(i);
-        let mouse = self.state.mouse;
-        self.state.forget();
-        self.state.mouse = mouse;
-        self.dirty = true;
-    }
-
     fn click(&mut self, id: Id, set: &mut Settings, about: &About) -> Option<Asked> {
         match id {
             ("close", _) => return Some(Asked::Close),
-            ("tab", i) => {
-                self.turn(i as usize);
+            ("min", _) => {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+                return None;
+            }
+            ("max", _) => {
+                self.zoom();
                 return None;
             }
             ("key", _) => return Some(Asked::PrintScreen(set.print_screen != Some(true))),
@@ -281,8 +381,7 @@ impl SettingsWindow {
             ("restart", _) => return Some(Asked::Restart),
             ("mics", _) => {
                 let c = self.corner();
-                let q = r(SIZE.0 - 42. - 230., 42. + 12. + 64. * 4. + 15., 230., 34.);
-                return Some(Asked::Microphones(q.times(self.scale).shift(c)));
+                return Some(Asked::Microphones(self.mics.times(self.scale).shift(c)));
             }
             ("updates", _) => set.check_updates = !set.check_updates,
             ("thumb", i) => {
@@ -310,7 +409,10 @@ impl SettingsWindow {
 
     /// Back onto a screen that is there.
     pub fn stay_seen(&self) {
-        let (w, h) = (SIZE.0 * self.scale, SIZE.1 * self.scale);
+        if self.before.is_some() {
+            return;
+        }
+        let (w, h) = (self.size.0 * self.scale, self.size.1 * self.scale);
         let c = self.corner();
         let q = r(c.x, c.y, w, h);
         let to = q.within(free_place(q.middle()));
@@ -333,256 +435,274 @@ impl SettingsWindow {
         let mut state = std::mem::take(&mut self.state);
         let g = self.g.clone();
         let mut surface = std::mem::replace(&mut self.surface, Gfx::unseen(1, 1));
-        let mut quiet = vec![];
         let end = g.draw(&mut surface, || {
             g.place(self.scale, P::default());
             let mut ui = Ui::new(&g, t, &mut state, lively);
             match self.page {
                 Page::Welcome => self.welcome(&mut ui),
-                Page::Tab(i) => quiet = self.tabs(&mut ui, i, set, about),
+                Page::All => self.all(&mut ui, set, about),
             }
         });
         self.surface = surface;
         self.state = state;
-        win::set_quiet(quiet);
+        self.roll(0.);
         end
     }
 
-    fn close_button(&self, ui: &mut Ui) {
-        let q = r(SIZE.0 - 42., 4., 34., 34.);
-        let id = ("close", 0);
-        ui.hit(id, q, Hand::Arrow, "");
-        let hot = ui.is_hot(id);
-        if hot {
-            ui.fill(q, 8., theme::Rgba::hex(0xd8354f));
+    /// Smaller, larger, away: on the right, as everywhere in Windows.
+    fn window_buttons(&self, ui: &mut Ui) {
+        let c = ui.t.ink;
+        for (i, name) in ["close", "max", "min"].into_iter().enumerate() {
+            let q = r(self.size.0 - (i + 1) as f32 * WINDOW_BUTTON, 0., WINDOW_BUTTON, STRIP);
+            let id = (name, 0);
+            ui.hit(id, q, Hand::Arrow, "");
+            let (hot, down) = (ui.is_hot(id), ui.is_down(id));
+            let red = name == "close" && hot;
+            if red {
+                ui.fill(q, 0., theme::Rgba::hex(0xc42b1c).a(if down { 0.85 } else { 1. }));
+            } else if hot {
+                ui.fill(q, 0., c.a(if down { 0.05 } else { 0.08 }));
+            }
+            let m = q.middle();
+            let m = r(m.x.round() - 5., m.y.round() - 5., 10., 10.);
+            match name {
+                "close" => ui.glyph("x", m.grow(2.), if red { theme::WHITE } else { c }),
+                "max" if self.before.is_some() => {
+                    ui.frame(r(m.x, m.y + 2., 8., 8.), 1.5, 1., c);
+                    ui.fill(r(m.x + 3., m.y, 6., 1.), 0., c);
+                    ui.fill(r(m.x + 9., m.y + 1., 1., 6.), 0., c);
+                }
+                "max" => ui.frame(m, 1.5, 1., c),
+                _ => ui.fill(r(m.x, m.y + 5., 10., 1.), 0., c),
+            }
         }
-        ui.glyph("x", q.grow(-9.), if hot { theme::WHITE } else { ui.t.shell_ink });
     }
 
     fn welcome(&self, ui: &mut Ui) {
         let t = *ui.t;
-        ui.fill(r(0., 0., SIZE.0, SIZE.1), 0., t.shell);
-        ui.fill(r(8., 42., SIZE.0 - 16., SIZE.1 - 50.), 11., t.page);
-        self.close_button(ui);
-        let a = ui.glide_from(("in", 0), 0., 1., 260., quint);
+        let (w, h) = self.size;
+        ui.fill(r(0., 0., w, h), 0., t.page);
+        self.window_buttons(ui);
+        let a = ui.glide_from(("in", 0), 0., 1., 320., quint);
+        let top = (h - 420.) / 2.;
+        let n = 116.;
+        key_cap(ui, r((w - n) / 2., top + 14. * (1. - a), n, n), 0.);
         if let Some(b) = &self.logo {
-            let n = 112. * (0.9 + 0.1 * a);
-            ui.g.image(b, r(320. - n / 2., 130. - n / 2., n, n), None, a, false);
+            let q = r((w + n) / 2. - 30., top + n - 30., 44., 44.);
+            ui.g.image(b, q.grow(-22. * (1. - a)), None, a, false);
         }
-        ui.middle_text("Let Print Screen open Blinkcap?", r(0., 208., SIZE.0, 32.), 24., 700, t.ink);
-        let small = t.page_small;
-        ui.middle_text("Windows opens Snipping Tool with this key now.", r(0., 250., SIZE.0, 22.), 14., 400, small);
-        ui.middle_text(
-            "Blinkcap will also start with Windows and wait beside the clock.",
-            r(0., 272., SIZE.0, 22.),
-            14.,
-            400,
-            small,
-        );
-        ui.middle_text(
-            "Turn it off in Settings, or uninstall it, and Snipping Tool gets the key back.",
-            r(0., 294., SIZE.0, 22.),
-            14.,
-            400,
-            small,
-        );
-        let yes = crate::ui::Button {
-            icon: None,
-            ..crate::ui::Button::word(("yes", 0), "check", "Use Print Screen")
+        ui.middle_text("Let Print Screen open Blinkcap?", r(0., top + 158., w, 32.), 24., 600, t.ink);
+        for (i, s) in [
+            "Windows opens Snipping Tool with this key now.",
+            "Blinkcap will also start with Windows and wait",
+            "beside the clock. Turn it off in Settings or uninstall it,",
+            "and Snipping Tool gets the key back.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.middle_text(s, r(0., top + 200. + 21. * i as f32, w, 21.), 14., 400, t.page_small);
         }
-        .kind(crate::ui::Kind::Main);
-        let w = ui.wide(yes.label, 14., 500).ceil() + 36.;
-        let no = ui.wide("Not now", 14., 500).ceil() + 28.;
-        let x = (SIZE.0 - w - no - 8.) / 2.;
-        for (id, s, x, w, main) in [(("yes", 0), yes.label, x, w, true), (("no", 0), "Not now", x + w + 8., no, false)] {
-            let q = r(x, 346., w, 38.);
+        let mut y = top + 312.;
+        for (id, s, main) in [(("yes", 0), "Use Print Screen", true), (("no", 0), "Not now", false)] {
+            let q = r((w - 240.) / 2., y, 240., 42.);
+            y += 50.;
             ui.hit(id, q, Hand::Finger, "");
             let (hot, down) = (ui.is_hot(id), ui.is_down(id));
             let k = if down { 0.2 } else if hot { 0.1 } else { 0. };
             if main {
-                ui.fill(q, 9., t.on_accent.over(k, t.accent));
-            } else {
-                ui.fill(q, 9., t.ink.a(0.08 + k * 0.5));
+                ui.fill(q, 21., t.page.over(k, t.ink));
+            } else if k > 0. {
+                ui.fill(q, 21., t.ink.a(k * 0.8));
             }
-            ui.middle_text(s, q, 14., 500, if main { t.on_accent } else { t.ink });
+            ui.middle_text(s, q, 14., 600, if main { t.page } else { t.ink });
             if ui.s.focus == Some(id) {
-                ui.frame(q.grow(3.), 12., 2., t.accent);
+                ui.frame(q.grow(3.), 24., 2., t.accent);
             }
         }
     }
 
-    /// Returns the parts of the strip that are clicked, in pixels.
-    fn tabs(&self, ui: &mut Ui, on: usize, set: &Settings, about: &About) -> Vec<(i32, i32)> {
+    fn all(&mut self, ui: &mut Ui, set: &Settings, about: &About) {
         let t = *ui.t;
-        ui.fill(r(0., 0., SIZE.0, SIZE.1), 0., t.shell);
-        let sheet = r(8., 42., SIZE.0 - 16., SIZE.1 - 50.);
-        let mut quiet = vec![];
-        let mut x = 26.;
-        let mut on_place = r(0., 0., 0., 0.);
-        let mut names = vec![];
-        for (i, name) in TABS.iter().enumerate() {
-            let w = ui.wide(name, 14., 500).ceil() + 30.;
-            let q = r(x, 7., w, 35.);
-            if i == on {
-                on_place = q;
-            }
-            ui.hit(("tab", i as u16), q, Hand::Finger, "");
-            quiet.push(((q.x * self.scale) as i32, (q.right() * self.scale) as i32));
-            names.push((i, *name, q));
-            x += w;
+        let (w, h) = self.size;
+        let left = ((w - WIDE) / 2.).round();
+        let right = left + WIDE - SIDE;
+        ui.fill(r(0., 0., w, h), 0., t.page);
+        let view = self.view();
+        let rolled = ui.glide(("roll", 0), self.rolled, 200., quint);
+        ui.g.clip(view);
+        ui.window = Some(view);
+        let mut row = Rows {
+            left: left + SIDE,
+            right,
+            y: view.y - rolled,
+            line: false,
+        };
+        let from = row.y;
+        self.rows(ui, &mut row, set, about);
+        self.long = row.y - from + 10.;
+        ui.window = None;
+        ui.g.unclip();
+        // Lines at the ends of the list only while something is behind them.
+        let most = (self.long - view.h).max(0.);
+        let edge = |k: f32| t.ink.a(0.1 * k.clamp(0., 1.));
+        ui.fill(r(0., view.y, w, 1.), 0., edge(rolled / 12.));
+        ui.fill(r(0., view.bottom(), w, 1.), 0., edge((most - rolled) / 12.));
+        if most > 1. {
+            let n = (view.h * view.h / self.long).max(36.);
+            let y = view.y + (view.h - n) * rolled / most;
+            let id = ("bar", 0);
+            ui.hit(id, r(w - 14., y, 14., n), Hand::Arrow, "");
+            let hot = ui.is_hot(id) || ui.s.down == Some(id);
+            let n2 = ui.glide(id, if hot { 6. } else { 3. }, 150., quint);
+            ui.fill(r(w - 4. - n2, y + 4., n2, n - 8.), n2 / 2., t.ink.a(if hot { 0.4 } else { 0.22 }));
         }
-        // One outline for the open tab and the sheet.
-        let (a, b) = (on_place.x, on_place.right());
-        let outline = format!(
-            "M{l},{y0} H{a0} A10,10,0,0,0,{a},{y1} V17 A10,10,0,0,1,{a1},7 H{b1} A10,10,0,0,1,{b},17 V{y1} A10,10,0,0,0,{b0},{y0} H{re} A11,11,0,0,1,{r},{y2} V{y3} A11,11,0,0,1,{re},{z} H{l} A11,11,0,0,1,{ll},{y3} V{y2} A11,11,0,0,1,{l},{y0} Z",
-            l = sheet.x + 11.,
-            ll = sheet.x,
-            y0 = sheet.y,
-            a0 = a - 10.,
-            y1 = sheet.y - 10.,
-            a1 = a + 10.,
-            b1 = b - 10.,
-            b0 = b + 10.,
-            re = sheet.right() - 11.,
-            r = sheet.right(),
-            y2 = sheet.y + 11.,
-            y3 = sheet.bottom() - 11.,
-            z = sheet.bottom(),
-        );
-        if let Ok(shape) = ui.g.path(&outline) {
-            ui.g.fill_shape(&shape.into(), t.page);
-        }
-        for (i, name, q) in names {
-            let id = ("tab", i as u16);
-            let c = if i == on {
-                t.ink
-            } else if ui.is_hot(id) {
-                t.shell_ink
-            } else {
-                t.shell_ink.over(0.74, t.shell)
-            };
-            ui.middle_text(name, q, 14., 500, c);
-            if ui.s.focus == Some(id) {
-                ui.frame(q.grow(-4.), 7., 2., t.accent);
-            }
-        }
-        self.close_button(ui);
-        ui.s.alpha = ui.glide_from(("page", 0), 0., 1., 150., quint);
-        let mut row = Rows { y: sheet.y + 12. };
-        let right = SIZE.0 - 42.;
-        match on {
-            0 => {
-                let key = match (set.print_screen, about.owner, about.registered) {
-                    (Some(true), Owner::SnippingTool, _) => "Windows still gives the key to Snipping Tool. Turn this off and on.",
-                    (Some(true), _, false) => "Another program holds this key.",
-                    (Some(true), ..) => "Turn this off and Snipping Tool gets the key back.",
-                    _ => "Snipping Tool has the key now.",
-                };
-                let y = row.next(ui, "Print Screen opens Blinkcap", key);
-                ui.toggle(("key", 0), set.print_screen == Some(true), p(right - 40., y + 5.));
-                let y = row.next(ui, "Start with Windows", if set.print_screen == Some(true) && !about.autostart {
-                    "After a restart, Print Screen works only once Blinkcap is open."
-                } else {
-                    "Waits quietly beside the clock."
-                });
-                ui.toggle(("auto", 0), about.autostart, p(right - 40., y + 5.));
-                let y = row.next(
-                    ui,
-                    "Record right away",
-                    if about.video_key {
-                        "Goes straight to video. Press again to stop."
-                    } else {
-                        "Another program holds these keys."
-                    },
-                );
-                let w = ui.wide("Shift  PrtSc", 13., 500);
-                ui.fill(r(right - w - 20., y + 3., w + 20., 28.), 7., t.ink.a(0.07));
-                ui.text("Shift  PrtSc", r(right - w - 10., y + 3., 0., 28.), 13., 500, t.ink.over(0.78, t.page));
-                let y = row.next(ui, "Show the thumbnail", "Drag it into any program.");
-                let i = match set.thumbnail {
-                    Thumbnail::Off => 0,
-                    Thumbnail::Seconds => 1,
-                    Thumbnail::UntilClosed => 2,
-                };
-                ui.choice("thumb", &["Off", "6 seconds", "Until closed"], i, right, y);
-                use update::State as S;
-                let version = env!("CARGO_PKG_VERSION");
-                let (say, button) = match &about.update {
-                    S::Off => (format!("Version {version}. This copy does not update itself."), None),
-                    S::Unknown => (format!("Version {version}"), Some(("check", "Check now"))),
-                    S::Checking => (format!("Version {version}. Looking for a newer one."), None),
-                    S::Newest => (format!("Version {version} is the newest."), Some(("check", "Check now"))),
-                    S::Downloading { done, total } => {
-                        (format!("Downloading, {}%", done * 100 / (*total).max(1)), None)
-                    }
-                    S::Ready { version, .. } => (format!("Version {version} is ready."), Some(("restart", "Restart"))),
-                    S::DidNotStart { version } => {
-                        (format!("Version {version} did not start here."), Some(("check", "Try again")))
-                    }
-                    S::Failed(why) => (why.clone(), Some(("check", "Try again"))),
-                };
-                let y = row.next(ui, "Updates", &say);
-                if let Some((id, s)) = button {
-                    ui.pick((id, 0), s, false, right, y);
-                }
-                if about.update != S::Off {
-                    let y = row.next(ui, "Look for updates by itself", "The only thing Blinkcap uses the internet for.");
-                    ui.toggle(("updates", 0), set.check_updates, p(right - 40., y + 5.));
-                }
-            }
-            1 => {
-                let y = row.next(ui, "After choosing an area", "");
-                ui.choice("after", &["Show tools", "Finish at once"], (set.after == After::Finish) as usize, right, y);
-                let y = row.next(ui, "Save to", &short(&set.pictures.clone().unwrap_or_else(paths::default_pictures)));
-                ui.pick(("pictures", 0), "Change", false, right, y);
-                let y = row.next(ui, "Save every screenshot", "Off: only copied to the clipboard.");
-                ui.toggle(("save", 0), set.save_pictures, p(right - 40., y + 5.));
-                let y = row.next(ui, "File type", "");
-                ui.choice("format", &["PNG", "JPEG"], (set.format == Format::Jpeg) as usize, right, y);
-                let y = row.next(ui, "Show the pointer", "");
-                ui.toggle(("pointer", 0), set.picture_pointer, p(right - 40., y + 5.));
-            }
-            2 => {
-                let y = row.next(ui, "Frames per second", "");
-                ui.choice("fps", &["30", "60"], (set.fps >= 60) as usize, right, y);
-                let y = row.next(ui, "Quality", "");
-                ui.choice("quality", &["Small file", "High"], set.quality_high as usize, right, y);
-                let y = row.next(ui, "Count down before recording", "");
-                ui.choice("count", &["Off", "3 seconds"], set.countdown as usize, right, y);
-                let y = row.next(ui, "Show the pointer", "");
-                ui.toggle(("vpointer", 0), set.video_pointer, p(right - 40., y + 5.));
-                let y = row.next(ui, "Microphone", "");
-                let name = set
-                    .microphone_id
-                    .as_ref()
-                    .and_then(|id| self.microphones.iter().find(|m| m.id == *id))
-                    .map_or("Windows default", |m| m.name.as_str());
-                ui.pick(("mics", 0), &cut(name, 34), true, right, y);
-                let y = row.next(ui, "Save to", &short(&set.videos.clone().unwrap_or_else(paths::default_videos)));
-                ui.pick(("videos", 0), "Change", false, right, y);
-            }
-            _ => {
-                let w = (SIZE.0 - 84. - 30.) / 4.;
-                for (i, c) in theme::all().enumerate() {
-                    let q = r(42. + (i % 4) as f32 * (w + 10.), sheet.y + 26. + (i / 4) as f32 * 82., w, 72.);
-                    let id = ("theme", i as u16);
-                    ui.hit(id, q, Hand::Finger, "");
-                    let down = ui.is_down(id);
-                    let k = ui.glide(id, if down { 0.97 } else { 1. }, 150., quint);
-                    let q = q.grow(-q.w * (1. - k) / 2.);
-                    ui.fill(q, 10., c.shell);
-                    ui.frame(q, 10., 1., t.ink.a(if ui.is_hot(id) { 0.3 } else { 0.12 }));
-                    if c.name == set.theme || ui.s.focus == Some(id) {
-                        ui.frame(q.grow(4.), 14., 2., t.accent);
-                    }
-                    ui.text(c.name, r(q.x + 11., q.y + 8., 0., 22.), 14., 500, c.shell_ink);
-                    ui.fill(r(q.x + 11., q.bottom() - 18., 26., 8.), 4., c.accent);
-                }
+        self.head(ui, left, right, set, about);
+        self.window_buttons(ui);
+        // The themes, always at hand.
+        let step = (WIDE - 2. * SIDE - 24.) / 11.;
+        for (i, c) in theme::all().enumerate() {
+            let q = r(left + SIDE + i as f32 * step, h - FOOT / 2. - 12., 24., 24.);
+            let id = ("theme", i as u16);
+            ui.hit(id, q.grow(5.), Hand::Finger, c.name);
+            let on = c.name == set.theme;
+            let to = if ui.is_down(id) { 10. } else if ui.is_hot(id) || on { 12. } else { 11. };
+            let n = ui.glide(id, to, 150., quint);
+            let m = q.middle();
+            let q = r(m.x - n, m.y - n, 2. * n, 2. * n);
+            ui.fill(q, n, c.shell);
+            ui.frame(q, n, 0.75, t.ink.a(0.25));
+            ui.fill(r(m.x - 4., m.y - 4., 8., 8.), 4., c.accent);
+            if on || ui.s.focus == Some(id) {
+                ui.frame(q.grow(4.), n + 4., 2., if on { t.ink } else { t.accent });
             }
         }
-        ui.s.alpha = 1.;
-        quiet
+        ui.tip(r(0., 0., w, h));
     }
+
+    fn head(&self, ui: &mut Ui, left: f32, right: f32, set: &Settings, about: &About) {
+        let t = *ui.t;
+        let on = set.print_screen == Some(true);
+        let cap = r(left + SIDE, STRIP + 10., 70., 70.);
+        ui.hit(("key", 1), cap, Hand::Finger, "");
+        let down = ui.is_down(("key", 1)) || ui.is_down(("key", 0));
+        let k = ui.glide(("cap", 0), if down || !on { 1. } else { 0. }, 160., quint);
+        key_cap(ui, cap, k);
+        let (name, more) = match (on, about.owner, about.registered) {
+            (true, Owner::SnippingTool, _) => {
+                ("Snipping Tool is in the way", "Windows still gives it the key. Turn this off and on.")
+            }
+            (true, _, false) => ("The key is taken", "Another program holds it. Close that program, then turn this off and on."),
+            (true, ..) => ("Print Screen is yours", "Press it and the screen stands still."),
+            _ => ("Print Screen is off", "Snipping Tool has the key now."),
+        };
+        let x = cap.right() + 18.;
+        let wide = right - 60. - x;
+        let two = ui.wide(more, 13., 400) > wide;
+        let y = cap.y + if two { 4. } else { 12. };
+        ui.text(name, r(x, y, 0., 26.), 19.5, 600, t.ink);
+        ui.lines(more, p(x, y + 28.), wide, 13., 400, t.page_small);
+        ui.toggle(("key", 0), on, p(right - 40., cap.y + 23.));
+    }
+
+    fn rows(&mut self, ui: &mut Ui, row: &mut Rows, set: &Settings, about: &About) {
+        let t = *ui.t;
+        let right = row.right;
+        let y = row.next(ui, "Record right away", if about.video_key { "" } else { "Another program holds these keys." });
+        let mut x = right;
+        for s in ["PrtSc", "Shift"] {
+            let w = ui.wide(s, 12.5, 500).ceil() + 18.;
+            let q = r(x - w, y + 4., w, 26.);
+            ui.fill(q.shift(p(0., 1.5)), 7., t.ink.a(0.22));
+            ui.fill(q, 7., if t.is_dark() { t.ink.over(0.17, t.page) } else { t.page });
+            ui.frame(q, 7., 0.75, t.ink.a(0.13));
+            ui.middle_text(s, q, 12.5, 500, t.ink);
+            x -= w + 6.;
+        }
+        let y = row.next(ui, "Show the thumbnail", "");
+        let i = match set.thumbnail {
+            Thumbnail::Off => 0,
+            Thumbnail::Seconds => 1,
+            Thumbnail::UntilClosed => 2,
+        };
+        ui.choice("thumb", &["Off", "6 seconds", "Until closed"], i, right, y);
+        let more = if set.print_screen == Some(true) && !about.autostart {
+            "After a restart, Print Screen works only once Blinkcap is open."
+        } else {
+            ""
+        };
+        let y = row.next(ui, "Start with Windows", more);
+        ui.toggle(("auto", 0), about.autostart, p(right - 40., y + 5.));
+
+        row.title(ui, "Screenshots");
+        let y = row.next(ui, "After choosing an area", "");
+        ui.choice("after", &["Show tools", "Finish at once"], (set.after == After::Finish) as usize, right, y);
+        let y = row.next(ui, "Save every screenshot", "Off: only copied to the clipboard.");
+        ui.toggle(("save", 0), set.save_pictures, p(right - 40., y + 5.));
+        let y = row.next(ui, "Save to", "");
+        ui.pick(("pictures", 0), &short(&set.pictures.clone().unwrap_or_else(paths::default_pictures)), false, right, y);
+        let y = row.next(ui, "File type", "");
+        ui.choice("format", &["PNG", "JPEG"], (set.format == Format::Jpeg) as usize, right, y);
+        let y = row.next(ui, "Show the pointer", "");
+        ui.toggle(("pointer", 0), set.picture_pointer, p(right - 40., y + 5.));
+
+        row.title(ui, "Video");
+        let y = row.next(ui, "Frames per second", "");
+        ui.choice("fps", &["30", "60"], (set.fps >= 60) as usize, right, y);
+        let y = row.next(ui, "Quality", "");
+        ui.choice("quality", &["Small file", "High"], set.quality_high as usize, right, y);
+        let y = row.next(ui, "Count down before recording", "");
+        ui.choice("count", &["Off", "3 seconds"], set.countdown as usize, right, y);
+        let y = row.next(ui, "Microphone", "");
+        let name = set
+            .microphone_id
+            .as_ref()
+            .and_then(|id| self.microphones.iter().find(|m| m.id == *id))
+            .map_or("Windows default", |m| m.name.as_str());
+        self.mics = ui.pick(("mics", 0), &cut(name, 32), true, right, y);
+        let y = row.next(ui, "Save to", "");
+        ui.pick(("videos", 0), &short(&set.videos.clone().unwrap_or_else(paths::default_videos)), false, right, y);
+        let y = row.next(ui, "Show the pointer", "");
+        ui.toggle(("vpointer", 0), set.video_pointer, p(right - 40., y + 5.));
+
+        use update::State as S;
+        let version = env!("CARGO_PKG_VERSION");
+        let (say, button) = match &about.update {
+            S::Off => ("This copy does not update itself.".to_owned(), None),
+            S::Unknown => (String::new(), Some(("check", "Check now"))),
+            S::Checking => ("Looking for a newer one.".to_owned(), None),
+            S::Newest => ("This is the newest.".to_owned(), Some(("check", "Check now"))),
+            S::Downloading { done, total } => (format!("Downloading, {}%", done * 100 / (*total).max(1)), None),
+            S::Ready { version, .. } => (format!("{version} is ready."), Some(("restart", "Restart"))),
+            S::DidNotStart { version } => (format!("{version} did not start here."), Some(("check", "Try again"))),
+            S::Failed(why) => (why.clone(), Some(("check", "Try again"))),
+        };
+        row.title(ui, "Updates");
+        let y = row.next(ui, &format!("Blinkcap {version}"), &say);
+        if let Some((id, s)) = button {
+            ui.pick((id, 0), s, false, right, y);
+        }
+        if about.update != S::Off {
+            let y = row.next(ui, "Look for updates by itself", "The only thing Blinkcap uses the internet for.");
+            ui.toggle(("updates", 0), set.check_updates, p(right - 40., y + 5.));
+        }
+    }
+}
+
+/// The key itself; `k` 1 is pressed in.
+fn key_cap(ui: &Ui, q: R, k: f32) {
+    let t = *ui.t;
+    let u = q.w / 70.;
+    let ink = |a| t.ink.over(a, t.page);
+    let round = 16. * u;
+    ui.fill(q.shift(p(0., 3. * u)), round, ink(if t.is_dark() { 0.02 } else { 0.32 }));
+    ui.g.fade(q, round, ink(if t.is_dark() { 0.16 } else { 0.11 }), ink(if t.is_dark() { 0.09 } else { 0.2 }));
+    ui.frame(q, round, 0.75, t.ink.a(0.16));
+    let top = r(q.x + 6. * u, q.y + (4. + 3. * k) * u, 58. * u, 55. * u);
+    let light = if t.is_dark() { (0.3 - 0.1 * k, 0.22 - 0.06 * k) } else { (0.07 * k, 0.03 + 0.08 * k) };
+    ui.g.fade(top, 11. * u, ink(light.0), ink(light.1));
+    ui.frame(top, 11. * u, 0.75, if t.is_dark() { t.ink.a(0.16) } else { t.ink.a(0.08) });
+    ui.text("PrtSc", r(top.x + 8. * u, top.y + 5. * u, 0., 18. * u), 12.5 * u, 600, t.ink.a(1. - 0.45 * k));
 }
 
 /// Asks for a folder. It has a loop of its own, so it needs a thread of its own.
@@ -611,24 +731,36 @@ impl Drop for SettingsWindow {
 }
 
 struct Rows {
+    left: f32,
+    right: f32,
     y: f32,
+    /// A line parts the next row from the one before.
+    line: bool,
 }
 
 impl Rows {
-    /// A line with a name; returns where a control of 34 in height begins.
+    fn title(&mut self, ui: &Ui, name: &str) {
+        self.y += 22.;
+        ui.text(name, r(self.left, self.y, 0., 24.), 13., 600, ui.t.page_small);
+        self.y += 28.;
+        self.line = false;
+    }
+
+    /// A row with a name; returns where a control of 34 in height begins.
     fn next(&mut self, ui: &Ui, name: &str, more: &str) -> f32 {
-        let y = self.y;
-        self.y += 64.;
-        if more.is_empty() {
-            ui.text(name, r(42., y + 15., 0., 34.), 14., 500, ui.t.ink);
-        } else if ui.wide(more, 12.5, 400) > 440. {
-            ui.text(name, r(42., y + 4., 0., 20.), 14., 500, ui.t.ink);
-            ui.lines(&cut(more, 140), p(42., y + 25.), 420., 12.5, 400, ui.t.page_small);
-        } else {
-            ui.text(name, r(42., y + 12., 0., 20.), 14., 500, ui.t.ink);
-            ui.text(more, r(42., y + 33., 0., 18.), 12.5, 400, ui.t.page_small);
+        let (x, y) = (self.left, self.y);
+        if std::mem::replace(&mut self.line, true) {
+            ui.fill(r(x, y, self.right - x, 1.), 0., ui.t.ink.a(0.075));
         }
-        y + 15.
+        if more.is_empty() {
+            self.y += 52.;
+            ui.text(name, r(x, y + 9., 0., 34.), 14., 400, ui.t.ink);
+            return y + 9.;
+        }
+        ui.text(name, r(x, y + 9., 0., 20.), 14., 400, ui.t.ink);
+        let high = ui.lines(&cut(more, 140), p(x, y + 30.), 285., 12.5, 400, ui.t.page_small);
+        self.y += 42. + high;
+        y + (42. + high - 34.) / 2.
     }
 }
 
@@ -640,13 +772,14 @@ pub fn cut(s: &str, n: usize) -> String {
     }
 }
 
-/// The end of a long path says more than its beginning.
+/// The last two folders say enough.
 fn short(path: &std::path::Path) -> String {
-    let s = path.display().to_string();
+    let names: Vec<_> = path.iter().map(|n| n.to_string_lossy()).collect();
+    let s = names[names.len().saturating_sub(2)..].join("\\").replace("\\\\", "\\");
     let n = s.chars().count();
-    if n <= 56 {
+    if n <= 34 {
         s
     } else {
-        ['…'].into_iter().chain(s.chars().skip(n - 55)).collect()
+        ['…'].into_iter().chain(s.chars().skip(n - 33)).collect()
     }
 }

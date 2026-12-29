@@ -14,8 +14,9 @@ use windows::{
             DirectWrite::*,
             Dxgi::{Common::*, *},
         },
+        System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
     },
-    core::{Interface, Result, w},
+    core::{BOOL, Interface, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -24,16 +25,14 @@ use crate::{
     theme::Rgba,
 };
 
-const FONT: &[u8] = include_bytes!("../assets/fonts/Commissioner-Upright.ttf");
-
 macro_rules! icons {
     ($($name:literal)*) => { &[$(($name, include_str!(concat!("../assets/icons/", $name, ".svg")))),*] };
 }
 const ICONS: &[(&str, &str)] = icons![
     "camera" "video-camera" "monitor" "gear-six" "x" "arrow-up-right" "square" "pencil-simple"
     "text-t" "drop-half" "arrow-counter-clockwise" "check" "copy" "folder-open" "speaker-high"
-    "speaker-slash" "microphone" "microphone-slash" "pause" "trash" "power" "caret-down"
-    "record-fill" "stop-fill" "play-fill"
+    "speaker-slash" "microphone-slash" "power" "caret-down"
+    "record-fill" "play-fill" "pause-fill" "speaker-high-fill" "microphone-fill" "trash-fill"
 ];
 const GLYPH: &str = include_str!("../assets/tray.svg");
 
@@ -47,7 +46,8 @@ pub struct Gfx {
     round: ID2D1StrokeStyle,
     dcomp: IDCompositionDevice,
     write: IDWriteFactory5,
-    fonts: IDWriteFontCollection1,
+    /// The typeface of Windows 11; the older one where it is missing.
+    modern: bool,
     formats: RefCell<HashMap<(u32, i32), IDWriteTextFormat>>,
     icons: RefCell<HashMap<&'static str, ID2D1PathGeometry>>,
 }
@@ -154,17 +154,12 @@ impl Gfx {
                 None,
             )?;
             let write: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let loader = write.CreateInMemoryFontFileLoader()?;
-            write.RegisterFontFileLoader(&loader)?;
-            let file = loader.CreateInMemoryFontFileReference(
-                &write,
-                FONT.as_ptr().cast(),
-                FONT.len() as u32,
-                None,
-            )?;
-            let set = write.CreateFontSetBuilder()?;
-            set.AddFontFile(&file)?;
-            let fonts = write.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?;
+            let mut fonts = None;
+            write.GetSystemFontCollection(false, &mut fonts, false)?;
+            let (mut at, mut there) = (0, BOOL(0));
+            if let Some(f) = fonts {
+                f.FindFamilyName(w!("Segoe UI Variable Text"), &mut at, &mut there)?;
+            }
             Ok(Rc::new(Self {
                 adapter: dxgi.GetAdapter()?,
                 dcomp: DCompositionCreateDevice(&dxgi)?,
@@ -175,7 +170,7 @@ impl Gfx {
                 brush,
                 round: round.into(),
                 write,
-                fonts,
+                modern: there.as_bool(),
                 formats: RefCell::default(),
                 icons: RefCell::default(),
             }))
@@ -219,6 +214,23 @@ impl Gfx {
                 h: h.max(1),
                 _tree: Some((target, visual)),
             })
+        }
+    }
+
+    /// Gives back what the graphics driver and Windows hold ready for speed only.
+    /// The next picture brings back the little of it that is needed.
+    pub fn slim(&self) {
+        unsafe {
+            self.dc.SetTarget(None);
+            if let Ok(d) = self.dc.GetDevice() {
+                d.ClearResources(0);
+            }
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 
@@ -504,6 +516,113 @@ impl Gfx {
         }
     }
 
+    /// The part of the picture that lies on `q`, cut round, when the whole of it is painted
+    /// `k` times larger with its corner at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cut_image(&self, b: &ID2D1Bitmap1, k: f32, at: P, q: R, radius: f32, alpha: f32, sharp: bool) {
+        unsafe {
+            let Ok(brush) = self.dc.CreateBitmapBrush(
+                b,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: if sharp {
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                    } else {
+                        D2D1_INTERPOLATION_MODE_LINEAR
+                    },
+                }),
+                Some(&D2D1_BRUSH_PROPERTIES {
+                    opacity: alpha,
+                    transform: Matrix3x2 {
+                        M11: k,
+                        M12: 0.,
+                        M21: 0.,
+                        M22: k,
+                        M31: at.x,
+                        M32: at.y,
+                    },
+                }),
+            ) else {
+                return;
+            };
+            self.dc.FillRoundedRectangle(&round(q, radius), &brush);
+        }
+    }
+
+    /// What glass over this picture lets through: a quarter of its size, very soft, with
+    /// stronger colours. Not while something is painted.
+    pub fn frost(&self, b: &ID2D1Bitmap1, soft: f32) -> Result<ID2D1Bitmap1> {
+        unsafe {
+            let size = b.GetSize();
+            let (w, h) = ((size.width / 4.).ceil().max(1.), (size.height / 4.).ceil().max(1.));
+            let blank = || self.blank(w as u32, h as u32, D2D1_BITMAP_OPTIONS_TARGET);
+            let (small, out) = (blank()?, blank()?);
+            let on = |target: &ID2D1Bitmap1, paint: &dyn Fn()| {
+                self.dc.SetTarget(target);
+                self.dc.BeginDraw();
+                self.place(1., P::default());
+                self.dc.Clear(None);
+                paint();
+                let end = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(None);
+                end
+            };
+            on(&small, &|| self.image(b, R { x: 0., y: 0., w, h }, None, 1., false))?;
+            let blur = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            blur.SetInput(0, &small, true);
+            blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                &(soft / 4.).to_ne_bytes(),
+            )?;
+            blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                &D2D1_BORDER_MODE_HARD.0.to_ne_bytes(),
+            )?;
+            let strong = self.dc.CreateEffect(&CLSID_D2D1Saturation)?;
+            strong.SetInput(0, &blur.GetOutput()?, true);
+            strong.SetValue(
+                D2D1_SATURATION_PROP_SATURATION.0 as u32,
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                &1.6f32.to_ne_bytes(),
+            )?;
+            let seen = strong.GetOutput()?;
+            on(&out, &|| {
+                self.dc.DrawImage(
+                    &seen,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            })?;
+            Ok(out)
+        }
+    }
+
+    /// From one colour at the top to another at the bottom.
+    pub fn fade(&self, q: R, radius: f32, top: Rgba, bottom: Rgba) {
+        unsafe {
+            let stops = [(0., top), (1., bottom)].map(|(position, c)| D2D1_GRADIENT_STOP {
+                position,
+                color: colour(c),
+            });
+            let rt: &ID2D1RenderTarget = &self.dc;
+            let Ok(stops) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return;
+            };
+            let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: v(P { x: q.x, y: q.y }),
+                endPoint: v(P { x: q.x, y: q.bottom() }),
+            };
+            if let Ok(brush) = self.dc.CreateLinearGradientBrush(&ends, None, &stops) {
+                self.dc.FillRoundedRectangle(&round(q, radius), &brush);
+            }
+        }
+    }
+
     pub fn clip(&self, q: R) {
         unsafe {
             self.dc
@@ -522,8 +641,12 @@ impl Gfx {
         }
         let f = unsafe {
             let f = self.write.CreateTextFormat(
-                w!("Commissioner"),
-                &self.fonts,
+                match (self.modern, size > 19.) {
+                    (true, true) => w!("Segoe UI Variable Display"),
+                    (true, false) => w!("Segoe UI Variable Text"),
+                    _ => w!("Segoe UI"),
+                },
+                None,
                 DWRITE_FONT_WEIGHT(weight),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,

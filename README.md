@@ -41,4 +41,4 @@ cargo build --release
 `blinkcap --scenes folder` paints every state of the app into PNG files, without touching the screen.
 
 ## Licence
-MIT or Apache 2.0, as you like. Icons by [Phosphor](https://phosphoricons.com), font [Commissioner](https://github.com/kosbarts/Commissioner).
+MIT or Apache 2.0, as you like. Icons by [Phosphor](https://phosphoricons.com).

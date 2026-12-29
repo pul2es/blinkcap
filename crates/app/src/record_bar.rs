@@ -15,7 +15,7 @@ use crate::{
     overlay::sound_buttons,
     panel::{Panel, Touch, free_place},
     theme::{RED, Rgba, Theme, WHITE},
-    ui::{Button, Hand, Kind, quint},
+    ui::{BUTTON, Button, Hand, quint},
     win,
 };
 
@@ -25,7 +25,13 @@ pub struct RecordBar {
     pub counting: Option<Instant>,
     area: R,
     hold: Option<(P, R)>,
-    blink: Instant,
+    born: Instant,
+    over: bool,
+    left: Option<Instant>,
+    /// As it was painted last.
+    open: bool,
+    /// What was heard in the last second, the newest at the end.
+    heard: [f32; BARS],
     pub time: Duration,
     pub paused: bool,
     pub levels: (f32, f32),
@@ -55,12 +61,18 @@ pub fn clock(d: Duration) -> String {
     }
 }
 
-const WIDE: f32 = 352.;
+/// Open, with an hour on the clock.
+const SIZE: (f32, f32) = (360., 48.);
+const LOW: f32 = 36.;
+const BARS: usize = 10;
+/// How long it stays open at the beginning, and after the mouse has left.
+const GREET: Duration = Duration::from_millis(2600);
+const LINGER: Duration = Duration::from_millis(600);
 
 impl RecordBar {
     pub fn new(g: &Rc<Gfx>, area: R, corners: bool, scale: f32, count: bool) -> Result<Self> {
         let free = free_place(area.middle());
-        let (w, h) = (WIDE * scale, 46. * scale);
+        let (w, h) = (SIZE.0 * scale, SIZE.1 * scale);
         let below = area.bottom() + 18. * scale;
         let y = if below + h <= free.bottom() - 6. * scale {
             below
@@ -71,7 +83,7 @@ impl RecordBar {
         };
         let x = (area.middle().x - w / 2.)
             .clamp(free.x + 8. * scale, (free.right() - w - 8. * scale).max(free.x + 8. * scale));
-        let panel = Panel::new(g, Touch::Mouse, p(x, y), (WIDE, 46.), scale)?;
+        let panel = Panel::new(g, Touch::Mouse, p(x, y), SIZE, scale)?;
         let frame = if corners || count {
             let q = area.grow(6. * scale);
             Some(Panel::new(g, Touch::None, p(q.x, q.y), (q.w / scale, q.h / scale), scale)?)
@@ -84,7 +96,11 @@ impl RecordBar {
             counting: count.then(Instant::now),
             area: if corners { area } else { R::default() },
             hold: None,
-            blink: Instant::now(),
+            born: Instant::now(),
+            over: false,
+            left: None,
+            open: true,
+            heard: [0.; BARS],
             time: Duration::ZERO,
             paused: false,
             levels: (0., 0.),
@@ -95,9 +111,15 @@ impl RecordBar {
         Ok(bar)
     }
 
+    /// For looking at it.
+    pub fn be_small(&mut self) {
+        self.born = self.born.checked_sub(GREET).unwrap_or(self.born);
+    }
+
     pub fn counted(&mut self) -> bool {
         if self.counting.is_some_and(|c| c.elapsed() >= COUNT) {
             self.counting = None;
+            self.born = Instant::now();
             self.panel.dirty = true;
             if self.area == R::default() {
                 self.frame = None;
@@ -112,7 +134,18 @@ impl RecordBar {
     pub fn moving(&self) -> bool {
         self.counting.is_some()
             || self.panel.wants_frame()
+            || self.open != self.wants_open()
             || self.frame.as_ref().is_some_and(Panel::wants_frame)
+    }
+
+    /// Small while nobody needs it.
+    fn wants_open(&self) -> bool {
+        self.ending.is_none()
+            && (self.over
+                || self.hold.is_some()
+                || self.panel.state.down.is_some()
+                || self.born.elapsed() < GREET
+                || self.left.is_some_and(|l| l.elapsed() < LINGER))
     }
 
     pub fn wake(&self) -> Option<Instant> {
@@ -131,6 +164,8 @@ impl RecordBar {
     pub fn tick(&mut self, time: Duration, paused: bool, levels: (f32, f32)) {
         let fall = |old: f32, new: f32| new.max(old * 0.7);
         self.levels = (fall(self.levels.0, levels.0), fall(self.levels.1, levels.1));
+        self.heard.rotate_left(1);
+        self.heard[BARS - 1] = if paused { 0. } else { levels.0.max(levels.1).clamp(0., 1.) };
         self.time = time;
         self.ticked = Some(Instant::now());
         self.paused = paused;
@@ -141,6 +176,10 @@ impl RecordBar {
         if let (Some((from, was)), Some(now)) = (self.hold, at) {
             self.panel.move_to(was.shift(now.sub(from)));
         }
+        if self.over && at.is_none() {
+            self.left = Some(Instant::now());
+        }
+        self.over = at.is_some();
         let local = at.map(|a| self.panel.local(a));
         if self.panel.state.mouse_to(local) {
             self.panel.dirty = true;
@@ -220,40 +259,81 @@ impl RecordBar {
         if self.counting.is_some() || !self.panel.wants_frame() {
             return Ok(());
         }
-        let (time, paused, levels, ending) = (clock(self.time), self.paused, self.levels, self.ending);
-        // The face shuts its eyes for a moment now and then.
-        let beat = self.blink.elapsed().as_millis() % 3600;
-        let shut = if paused {
-            0.3
-        } else if lively && beat < 260 {
-            1. - 0.88 * (beat as f32 / 260. * std::f32::consts::PI).sin()
-        } else {
-            1.
-        };
-        self.panel.paint(t, lively, |ui, q| {
-            let a = ui.glide_from(("in", 0), 0., 1., 150., quint);
+        let (time, paused, levels) = (clock(self.time), self.paused, self.levels);
+        let (ending, heard, open) = (self.ending, self.heard, self.wants_open());
+        self.open = open;
+        let beat = (self.born.elapsed().as_secs_f32() * 3.6).cos() * 0.5 + 0.5;
+        let mut part = None;
+        self.panel.paint(&t.black(), lively, |ui, all| {
+            let a = ui.glide_from(("in", 0), 0., 1., 180., quint);
             ui.s.alpha = a;
+            let k = ui.glide(("open", 0), if open { 1. } else { 0. }, 260., quint);
+            let words = ending.unwrap_or(&time);
+            let text = ui.wide(words, 14., 600).ceil();
+            let wave = if ending.is_some() { 0. } else { BARS as f32 * 4.5 + 8. };
+            // The dot, the time and the wave; then the buttons.
+            let first = 18. + text + wave;
+            let small = r(0., 0., 28. + first, LOW);
+            let step = BUTTON + 2.;
+            let large = r(0., 0., 18. + first + 10. + 4. * step + 6. + 32. + 8., SIZE.1);
+            let m = all.middle();
+            let centre = |q: R| r(m.x - q.w / 2., m.y - q.h / 2., q.w, q.h);
+            let q = centre(small).blend(centre(large), k);
+            // At once when it opens, so that the mouse is not lost on the way.
+            part = Some(if open { centre(large) } else { q });
             let q = q.shift(p(0., 6. * (1. - a)));
-            ui.floating(q, 14.);
-            let y = q.y + 6.;
-            let ground = if paused { ui.t.ink.over(0.38, ui.t.float) } else { RED };
-            face(ui, r(q.x + 11., q.y + 11., 24., 24.), ground, shut);
-            ui.text(&time, r(q.x + 45., q.y, 0., q.h), 15., 500, ui.t.ink);
-            let mut x = q.x + 106.;
-            let (icon, tip) = if paused { ("play-fill", "Resume") } else { ("pause", "Pause") };
-            x += ui.button(&Button::icon(("pause", 0), icon, tip), p(x, y)) + 2.;
-            x += sound_buttons(ui, set.system_sound, set.microphone, levels, p(x, y)) + 7.;
-            ui.line(x, y + 8.);
-            x += 6.;
-            ui.button(&Button::icon(("bin", 0), "trash", "Discard"), p(x, y));
-            let stop = Button::word(("stop", 0), "stop-fill", ending.unwrap_or("Stop")).kind(Kind::Red);
-            let w = ui.button_wide(&stop);
-            ui.button(&stop, p(q.right() - 6. - w, y));
-            if beat < 260 && !paused && ui.lively {
-                ui.s.moving = true;
+            ui.shadow(q, q.h / 2.);
+            ui.fill(q, q.h / 2., ui.t.float);
+            ui.frame(q, q.h / 2., 0.75, WHITE.a(0.14));
+            let mut x = q.x + 14. + 4. * k;
+            let y = q.middle().y;
+            let dot = if paused || ending.is_some() { ui.t.small } else { RED.a(0.45 + 0.55 * beat) };
+            ui.fill(r(x, y - 4.5, 9., 9.), 4.5, dot);
+            x += 18.;
+            let ink = if paused { ui.t.small } else { WHITE };
+            ui.text(words, r(x, q.y, 0., q.h), 14., 600, ink);
+            x += text;
+            if ending.is_none() {
+                x += 10.;
+                for l in heard {
+                    let h = 3. + 16. * l.sqrt();
+                    ui.fill(r(x, y - h / 2., 2.5, h), 1.25, if paused { ui.t.small } else { RED });
+                    x += 4.5;
+                }
+                x -= 2.;
             }
-            ui.tip(q.grow(40.));
-        })
+            if k <= 0.02 {
+                return;
+            }
+            ui.s.alpha = a * k;
+            ui.g.clip(q);
+            x += 10.;
+            let y = m.y - BUTTON / 2.;
+            let (icon, tip) = if paused { ("play-fill", "Resume") } else { ("pause-fill", "Pause") };
+            x += ui.button(&Button::icon(("pause", 0), icon, tip), p(x, y)) + 2.;
+            x += sound_buttons(ui, set.system_sound, set.microphone, levels, p(x, y)) + 2.;
+            x += ui.button(&Button::icon(("bin", 0), "trash-fill", "Discard"), p(x, y)) + 6.;
+            let ring = r(x, m.y - 16., 32., 32.);
+            let id = ("stop", 0);
+            ui.hit(id, ring.grow(4.), Hand::Finger, "Stop");
+            let (hot, down) = (ui.is_hot(id), ui.is_down(id));
+            ui.frame(ring, 16., 2., WHITE.a(if hot { 1. } else { 0.88 }));
+            let n = ui.glide(id, if down { 5.5 } else if hot { 7.8 } else { 6.5 }, 150., quint);
+            let c = ring.middle();
+            ui.fill(r(c.x - n, c.y - n, 2. * n, 2. * n), 4., RED);
+            if ui.s.focus == Some(id) {
+                ui.frame(ring.grow(3.), 19., 2., ui.t.accent);
+            }
+            ui.g.unclip();
+            if open {
+                ui.s.alpha = 1.;
+                ui.tip(all.grow(40.));
+            } else {
+                ui.unhit();
+            }
+        })?;
+        self.panel.touch_part(part);
+        Ok(())
     }
 }
 
@@ -274,24 +354,6 @@ fn corner_marks(ui: &crate::ui::Ui, q: R) {
         ui.g.clip(part);
         ui.frame(q, 9., 3., RED);
         ui.g.unclip();
-    }
-}
-
-/// The face of the logo: crop corners and two eyes.
-pub fn face(ui: &crate::ui::Ui, q: R, ground: Rgba, open: f32) {
-    ui.fill(q, 7.5, ground);
-    let k = q.w / 24.;
-    let u = |x: f32, y: f32, w: f32, h: f32| r(q.x + x * k, q.y + y * k, w * k, h * k);
-    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let (right, low) = (x == 1, y == 1);
-        let cx = if right { 13.8 } else { 4.6 };
-        let cy = if low { 13.8 } else { 4.6 };
-        ui.fill(u(cx, if low { 17.6 } else { 4.6 }, 5.6, 1.8), 0.9 * k, WHITE);
-        ui.fill(u(if right { 17.6 } else { 4.6 }, cy, 1.8, 5.6), 0.9 * k, WHITE);
-    }
-    let h = 5.6 * open;
-    for x in [9., 13.] {
-        ui.fill(u(x, 12. - h / 2., 2., h), k, WHITE);
     }
 }
 

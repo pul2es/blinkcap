@@ -349,7 +349,7 @@ impl Drop for Sheet {
 }
 
 /// The slow way, which works on every screen.
-fn blit(q: R) -> Result<Image> {
+pub fn blit(q: R) -> Result<Image> {
     let (w, h) = (q.w as i32, q.h as i32);
     let mut sheet = Sheet::new(w, h)?;
     unsafe {
